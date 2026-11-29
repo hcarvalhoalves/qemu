@@ -73,7 +73,8 @@ static void af_udc_count(AfUdc *u, int n)
     W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 1 : 2));
 }
 
-static void af_udc_wr(AfUdc *u, hwaddr pa)
+/* true if the write reset the count */
+static bool af_udc_wr(AfUdc *u, hwaddr pa)
 {
     uint32_t v = R(pa);
 
@@ -81,12 +82,14 @@ static void af_udc_wr(AfUdc *u, hwaddr pa)
         u->cnt = v & 0x40 ? R(u->base + 4) & 0xFFFF : 0;
         W(pa, v & ~0x48u);
         W(u->base, u->cnt);
+        return true;
     } else if (pa == u->base) {
         u->cnt = v & 0xFFFF;
     } else if (pa == u->base + 0xC) {
         u->cmpf &= !!(v & 0x10);
         W(pa, (v & ~0x10u) | (u->cmpf ? 0x10 : 0));
     }
+    return false;
 }
 
 /*
@@ -126,6 +129,7 @@ static void af_udc_wr(AfUdc *u, hwaddr pa)
 #define AF_BACKLASH  23                 /* pulses of gear dead band */
 uint32_t pentax_af_focus = 400;
 static double af_pos = AF_TRAVEL / 2, af_motor = AF_TRAVEL / 2;
+static double af_img = AF_TRAVEL / 2;   /* the lens the line being read sees */
 static int64_t af_mt;
 static double af_lastv;
 
@@ -176,23 +180,42 @@ void pentax_af_motor(void)
  * The line sensor's picture. FACT: AfSensorReadout's zone tables (0x400FDE12:
  * 13 segments of 12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12 blocks of
  * 18 pixels on line 0; 0x400FDE1F: an AF zone's two images are segments
- * 3 / 7, 4 / 8, 5 / 9 or 1 / 11, its "side" 0 and 1).
- * ponytail: every image pair sees the same texture, side 0 shifted by
- * +d/2 and side 1 by -d/2 pixels, d = AF_PD_K x (lens - subject); line 1
- * is split in halves the same way; gaps read black. The texture is value
- * noise: a periodic one (sums of sines) gave per-area defocus values of
- * both signs. With this one, A's per-area defocus (SetBackupDefocusData,
- * FUN_40034c1c) has one sign for nearly all areas and scales with d;
- * the sign of d was chosen so that a far subject drives the lens towards
- * it (Spot area).
+ * 3 / 7, 4 / 8, 5 / 9 or 1 / 11, its "side" 0 and 1). A reads line 0 block
+ * by block (FUN_40087FD0): a block is one image column, its 18 pixels two
+ * halves of 9 sub-lines; it inverts each pixel (0x3FF - black - raw) and
+ * corrects it per pixel and row (tables blank, 0xFF, on these bodies).
+ * Line 1 enters the defocus too.
+ * ponytail: every image pair sees the same texture along the blocks, side 0
+ * shifted by +d/2 and side 1 by -d/2 blocks, d = AF_PD_K x (lens -
+ * subject); sub-line j reads it AF_SUBLINE columns further, both halves
+ * alike, line 1 (split in halves the same way) AF_LINE1 further; gaps read
+ * AF_GAP (black once inverted). With this, A's Spot defocus
+ * (SetBackupDefocusData, FUN_40034c1c, area 0x5D) grows linearly, about 330
+ * units per block of d (lens at rest), and a half-press first drives the
+ * lens towards the subject; the sign of d was chosen for that. Ceiling:
+ * nothing consistent for |d| below about one block (20 pulses), so AF-S
+ * does not settle on the subject, and the per-pixel calibration is blank;
+ * a sub-block phase picture needs the per-sub-line geometry, not known
+ * yet. The whole line sees the
+ * lens where it was when its readout started (UDC1 count reset, af_img):
+ * with each pixel's own position, the defocus read while the lens ran at
+ * full speed was garbage (thousands of units). ponytail: A captures the
+ * motor count at the integration start (FUN_4005A22C), 1.5-5 ms before; at
+ * 4000 pulses/s that is up to 20 pulses off, which a stopped measurement
+ * corrects. Calibration knobs: AF_PD_K, AF_SUBLINE, AF_LINE1, AF_GAP,
+ * AF_KNOT.
  */
-#define AF_PD_K 0.05                    /* pixels of phase per AF pulse */
+#define AF_PD_K    0.05                 /* blocks of phase per AF pulse */
+#define AF_SUBLINE 50                   /* texture columns per sub-line */
+#define AF_LINE1   1000                 /* line 1's texture offset */
+#define AF_GAP     0x3C0                /* raw level of the gaps */
+#define AF_KNOT    6                    /* texture knot spacing, blocks */
 
-/* Aperiodic texture (value noise, a knot every 6 pixels), +-250 */
+/* Aperiodic texture (value noise, a knot every AF_KNOT columns), +-250 */
 static double af_texture(double x)
 {
-    int64_t k = floor(x / 6);
-    double t = x / 6 - k, a, b;
+    int64_t k = floor(x / AF_KNOT);
+    double t = x / AF_KNOT - k, a, b;
 
     a = (((uint32_t)k * 2654435761u) >> 16 & 0x1FF) - 256;
     b = (((uint32_t)(k + 1) * 2654435761u) >> 16 & 0x1FF) - 256;
@@ -204,24 +227,24 @@ static uint16_t af_pixel(int l, uint32_t p)
     static const uint8_t seg[13] = {
         12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12,
     };
-    double d = AF_PD_K * (af_pos - (int)MIN(pentax_af_focus, AF_TRAVEL)), x;
+    double d = AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)), x;
     uint32_t b = p / 18, o = 0;
     int s = 0, side;
 
     if (l) {
         side = b >= 84;
-        x = p - side * 84 * 18;
+        x = b - side * 84 + AF_LINE1;
     } else {
         while (s < 12 && b >= o + seg[s]) {
             o += seg[s++];
         }
         if (!(s & 1) || s == 6) {
-            return 0x40;
+            return AF_GAP;
         }
         side = s > 6;
-        x = p - o * 18;
+        x = b - o;
     }
-    x += side ? -d / 2 : d / 2;
+    x += AF_SUBLINE * (p % 9) + (side ? -d / 2 : d / 2);
     return 0x200 + af_texture(x);
 }
 
@@ -330,7 +353,10 @@ void pentax_af_wr(hwaddr pa)
     if (!af_tm) {
         af_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_fire, NULL);
     }
-    af_udc_wr(&af_udc[i], pa & ~3ULL);
+    if (af_udc_wr(&af_udc[i], pa & ~3ULL) && !i) {     /* a readout starts */
+        pentax_af_motor();
+        af_img = af_pos;
+    }
     if (!i) {
         af_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
                 (int64_t)af_udc[0].cnt * AF_PX_NS;
