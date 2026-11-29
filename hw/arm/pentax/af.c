@@ -9,8 +9,7 @@
  *    AF motor's two-phase pulses (CCR 0x8800). Registers: count +0,
  *    reload/compare +4, CSR +0xC (bit 7 start FUN_4001d768, bit 6 compare
  *    interrupt enable FUN_4001d430, bit 4 compare flag cleared by writing 0
- *    FUN_4001d2e0, bits 1-0 count direction FUN_4001d784: AfMotor wants 2
- *    while it expects the count to rise, 1 while it falls), CCR +0x14
+ *    FUN_4001d2e0, bits 1-0 count direction FUN_4001d784), CCR +0x14
  *    (bits 11-10 mode, FUN_4001d6a0). Before a readout A writes reload 0,
  *    CCR 0x8540 (bit 6 set) and then reload 0x16C8 (FUN_40040d8c).
  *  - Each pixel clock the ADC units convert one pixel of the sensor's two
@@ -71,7 +70,7 @@ static void af_udc_count(AfUdc *u, int n)
         u->cmpf = true;
     }
     W(u->base, u->cnt);
-    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 2 : 1));
+    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 1 : 2));
 }
 
 static void af_udc_wr(AfUdc *u, hwaddr pa)
@@ -108,10 +107,16 @@ static void af_udc_wr(AfUdc *u, hwaddr pa)
  * FUN_40050858) it stops the drive as stalled (FUN_40050928 ->
  * FUN_4005081c). AfMotor takes up gear backlash before it stops: a drive of
  * 0x17 pulses back after each move (AfBacklashDriveSequence FUN_4005258c).
- * INF: 0x201 is the idle level, so a channel drives by the fraction of time
- * it is not at it; ch1 driving counts UDC3 up and moves the lens towards
- * the closest-focus end; the encoder is on the motor, so the lens follows
- * it through AF_BACKLASH pulses of dead band.
+ * Near the end of a drive AfMotor loads UDC3 with twice the pulses to go,
+ * +2N for direction 1 and -2N for direction 0 (FUN_40050564), checks the
+ * count direction (FUN_40040870: 2 for direction 1, 1 for direction 0) and
+ * re-drives |count| / 2 (FUN_40050e8c).
+ * INF: so UDC3 counts towards 0 while the motor turns the commanded way,
+ * and direction flags 1 / 2 mean up / down (with the opposite, AfMotor
+ * re-drove 0x17 pulses for ever); 0x201 is the idle level, so a channel
+ * drives by the fraction of time it is not at it; ch1 (direction 1) moves
+ * the lens towards the closest-focus end; the encoder is on the motor, so
+ * the lens follows it through AF_BACKLASH pulses of dead band.
  * ponytail: no inertia or load; constant speed per drive fraction
  * (AF_MOTOR_PPS), hard stops at 0 and AF_TRAVEL. The calibration knobs are
  * AF_MOTOR_PPS, AF_TRAVEL, AF_BACKLASH and AF_PD_K (below).
@@ -160,7 +165,7 @@ void pentax_af_motor(void)
     if (af_mt && n) {
         pentax_tmr_pulse(2, abs(n));
         pentax_exiu_pulse(PENTAX_EXIU_AFM);
-        af_udc_count(&af_udc[1], 2 * n);
+        af_udc_count(&af_udc[1], -2 * n);
         af_irq();
     }
     af_motor = m;
