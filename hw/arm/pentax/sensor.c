@@ -447,8 +447,8 @@ static const MemoryRegionOps pentax_mech_ops = {
  * So a readout of pitch k lines is every k-th line of a frame k times as
  * tall, starting at frame line PTRMVS mod k (INF: true for both bodies' still
  * readouts, the K-1 II's k = 1). It gets those rows of the file when that
- * frame is the file's size; others (the boot-time 152x40 readouts) are only
- * logged. pentax_sraw_at = the frame's line 0. Samples scale by k =
+ * frame is the file's size; others are only logged, except the K-1 II
+ * viewfinder AE sensor's (pitch 0x260, see the AE sensor below), skipped. pentax_sraw_at = the frame's line 0. Samples scale by k =
  * 2^scene-ev x gain / (ISO_raw / 100) x t / T_raw x (F_raw / F)^2 (gain at
  * the readout, see the CIS above; t, F from the mechanism mock):
  * (v - 64) x k + 64, clipped to 0..16318 (both known raws' DNG BlackLevel /
@@ -573,6 +573,9 @@ static void pentax_sraw_readout(int n)
     double e = pentax_still_k(false);
     g_autofree uint16_t *lut = NULL, *row = NULL;
 
+    if (pentax_body->ae_afe_spi && p == 0x260) {
+        return;     /* the viewfinder AE sensor's PWCH0/1 frames (below) */
+    }
     if (s > 1 || !k || p % (w * 2) ||
         (uint64_t)w * h * k * 2 != pentax_sraw_len) {
         qemu_log("pentax: sensor-raw: readout %ux%u pitch %u is not the "
