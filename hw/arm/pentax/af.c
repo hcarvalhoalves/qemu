@@ -131,7 +131,7 @@ uint32_t pentax_af_focus = 400;
 static double af_pos = AF_TRAVEL / 2, af_motor = AF_TRAVEL / 2;
 static double af_img = AF_TRAVEL / 2;   /* the lens the line being read sees */
 static int64_t af_mt;
-static double af_lastv;
+static double af_lastv, af_m0;       /* drive speed; motor at its start */
 
 static void af_irq(void);
 
@@ -160,11 +160,22 @@ void pentax_af_motor(void)
     /* the lens follows the motor through the gear's dead band */
     af_pos = MAX(0.0, MIN((double)AF_TRAVEL, MAX(m - AF_BACKLASH, MIN(af_pos, m))));
     m = MAX(af_pos, MIN(af_pos + AF_BACKLASH, m));       /* stalls at the stops */
-    if (v != af_lastv) {
-        qemu_log_mask(LOG_UNIMP, "pentax-af: %.3f s lens %.1f drive %.0f/s\n",
-                      now / 1e9, af_pos, v);
-        af_lastv = v;
+    if (v * af_lastv > 0 && v != af_lastv) {
+        qemu_log("pentax-af: %.3f s motor speed %.0f pulses/s at lens %.0f\n",
+                 now / 1e9, fabs(v), af_pos);
+    } else if (af_lastv && v != af_lastv) {
+        qemu_log("pentax-af: %.3f s motor stops: lens %.0f, moved %+.0f "
+                 "pulses, %s\n", now / 1e9, af_pos, m - af_m0,
+                 af_pos == 0 || af_pos == AF_TRAVEL ? "stalled at the hard stop"
+                                                    : "commanded");
     }
+    if (v && v * af_lastv <= 0) {
+        qemu_log("pentax-af: %.3f s motor drives %s at %.0f pulses/s "
+                 "from lens %.0f\n", now / 1e9, v > 0 ? "near" : "far",
+                 fabs(v), af_pos);
+        af_m0 = m;
+    }
+    af_lastv = v;
     n = floor(m) - floor(af_motor);
     if (af_mt && n) {
         pentax_tmr_pulse(2, abs(n));
@@ -354,8 +365,21 @@ void pentax_af_wr(hwaddr pa)
         af_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_fire, NULL);
     }
     if (af_udc_wr(&af_udc[i], pa & ~3ULL) && !i) {     /* a readout starts */
+        static double seen = NAN;           /* lens, subject last logged */
+        static uint32_t seen_focus;
+        double d;
+
         pentax_af_motor();
         af_img = af_pos;
+        d = AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL));
+        if (round(af_img) != seen || pentax_af_focus != seen_focus) {
+            qemu_log("pentax-af: %.3f s sensor reads: lens %.0f, subject %u, "
+                     "phase %+.2f blocks (%+.0f px)\n",
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, af_img,
+                     pentax_af_focus, d, d * 18);
+            seen = round(af_img);
+            seen_focus = pentax_af_focus;
+        }
     }
     if (!i) {
         af_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
