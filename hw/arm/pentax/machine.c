@@ -26,6 +26,7 @@
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
  *        [,honor-force=0|1][,sensor-image=JPEG][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
+ *        [,af=0|1]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
  *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
  *   image B entry, in Secure SVC, MMU off). mmio-log records every write
@@ -475,6 +476,12 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "the sensor-raw frame's own exposure T:ISO[:F] (its DNG ExposureTime, "
         "ISO and FNumber, e.g. 1/160:400:8; default 1/125:100:8): the frame "
         "is scaled by the programmed exposure over this");
+    object_class_property_add_uint8_ptr(oc, "af", &pentax_af,
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "af",
+        "1 = AF hardware: the M100 AF sensor link, A's 1 ms AF tick and an "
+        "F 50mm F1.4 AF lens (work in progress: no line-sensor readout); "
+        "0 (default) = no AF sensor and an A lens, MF only");
     object_class_property_add_uint8_ptr(oc, "scene-exposure",
                                         &pentax_scene_exp,
                                         OBJ_PROP_FLAG_READWRITE);

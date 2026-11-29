@@ -172,6 +172,10 @@ void pentax_io_init(void);
 bool pentax_mcu_selected(void);
 uint8_t pentax_mcu_xfer(uint8_t out);
 uint8_t pentax_dpu_xfer(uint8_t out);
+extern uint8_t pentax_af;
+bool pentax_m100_selected(void);
+uint8_t pentax_m100_xfer(uint8_t out);
+uint8_t pentax_lens_xfer(uint8_t out);
 #define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
 #define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
 void pentax_exiu_pulse(int ch);

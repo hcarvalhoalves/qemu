@@ -305,6 +305,59 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  * which saves settings to NAND. ponytail: no power-on after it (quit and
  * boot again); the other power-block bits stay released.
  */
+/*
+ * AF hardware, only with af=on (default off: today's MF-only body).
+ * FACT (K-1 II 2.51 image A, decompile and traces):
+ *  - M100 (the viewfinder phase-detection AF sensor) on MFS ch3 CSIO, chip
+ *    select GPIO 0xD0002044 bit1 low (FUN_4007d3d0 / FUN_4007d8c8). A
+ *    register write is one 2-byte frame [~reg][~val] (FUN_4007d4b0, both
+ *    bytes inverted); a read sends the frame, then clocks 5 or 14 bytes
+ *    (reg 9 bit 5 / bit 6, FUN_4007c940 / FUN_4007ca8c).
+ *  - Presence (FUN_4003fcc4): with the pull-up on, 0xD0002044 bit2 (the
+ *    M100's SP output, AfDriver port 0x7B) reads 0. The link test
+ *    (FUN_4007cb04) then sets and clears reg 0xFE bit0 and reg 0xFD bit0
+ *    and wants 0xD0002014 bit4 (port 0x26) and that SP line to follow.
+ *  - Lens: LensService (lens/LENS.md) reads contacts C from DPU reg 0x19
+ *    (bits 0-2 = C bits 4-6, bit 4 = C bit 0, bit 3 = ROM present), reg 1
+ *    bit 0 (C bit 2, while reg 0x11 bit 0) and GPIO 0xD0002038 bit5 (C bit
+ *    1), then clocks the ROM out of MFS ch0 after DPU reg 0x18 bit 4 (RES)
+ *    falls, while bit 7 (session) is set and bit 2 (body drives DATA) is
+ *    clear. The ROM is the firmware's own built-in vector FUN_4009dc90 (an F
+ *    50mm F1.4: ROM[0] & 7 = 0 and ROM[7] bit 5 clear, so kind 8, a
+ *    screw-drive AF lens; the status screen then shows AF.S and the 33-point
+ *    area instead of MF). C = 0x10: aperture ring at A, F22 minimum, 8
+ *    stops (F1.4) by exiftool's decoding (INF).
+ *  - A's 1 ms AF tick: timer ch1, GIC 0x81 (pentax_tmr_*, soc.c), started
+ *    after "M100 Communication OK"; without it the AF engine never runs.
+ * ponytail: the M100 is a register file (reads return 0) and the line-sensor
+ * readout behind it (PWM pixel clock, UDC1 0x2C014020 pixel count, ADC
+ * units 0x2C010000/0x2C010400, HDMAC1 ch5/ch6) is not modelled, so every
+ * AF cycle ends in OB_COUNT_WAIT_ERROR / AF_SP_ERROR; no lens focus motor.
+ */
+uint8_t pentax_af;
+static uint8_t pentax_m100_reg[256], pentax_m100_cmd;
+static unsigned pentax_m100_pos, pentax_lens_pos;
+static const uint8_t pentax_lens_rom[16] = {
+    0x18, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x41,
+    0x51, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB,
+};
+#define PENTAX_LENS_C 0x10
+
+bool pentax_m100_selected(void)
+{
+    return pentax_af && pentax_d0 && !(PENTAX_GPIO(0xD0002044) & 2);
+}
+
+uint8_t pentax_m100_xfer(uint8_t out)
+{
+    if (pentax_m100_pos++ == 0) {
+        pentax_m100_cmd = ~out;
+    } else if (pentax_m100_pos == 2) {
+        pentax_m100_reg[pentax_m100_cmd] = ~out;
+    }
+    return 0;
+}
+
 static uint8_t pentax_pwr = 0x1E;
 static uint8_t pentax_gpkeys = 3;     /* bit0 SwR, bit1 AF start */
 
@@ -325,10 +378,12 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
          * A FUN_4003fcc4 @0x4003fce8: bit 2 set = M100 SP pull-up missing
          * ("M100 No Connect"), so A starts its forced 1 ms timer and hands
          * the AF block to B (FUN_40037874); else LV's AF lock FUN_4024cb44
-         * spins. ponytail: M100 reported absent, MF only; model the M100
-         * TINT echo (FUN_4007cb04) for phase AF.
+         * spins. With af=on: the M100's SP line (above).
          */
-        word |= 4;
+        word = (word & ~4u) |
+               (!pentax_af || pentax_m100_reg[0xFD] & 1 ? 4 : 0);
+    } else if (pa == 0xD0002014 && pentax_af) {
+        word = (word & ~0x10u) | (pentax_m100_reg[0xFE] & 1 ? 0x10 : 0);
     } else if (pa == 0xD0002028) {
         /*
          * SRIC / sensor ready (m_pcPortSric, port id 0x76), else asserts at
@@ -360,6 +415,9 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
                 pentax_ap_t = 0;
             }
         }
+        if (pentax_af) {
+            word = (word & ~0x20u) | (PENTAX_LENS_C & 2 ? 0x20 : 0);
+        }
     }
     return word;
 }
@@ -384,6 +442,18 @@ static unsigned pentax_dpu_pos;
 static uint8_t pentax_dpu_cmd, pentax_dpu_regs[0x20];
 static uint8_t pentax_keys[4], pentax_reg1 = 0xFF;
 
+/* MFS ch0 CSIO byte: the lens ROM stream (af=on, see AF hardware) */
+uint8_t pentax_lens_xfer(uint8_t out)
+{
+    uint8_t s = pentax_dpu_regs[0x18];
+
+    if (!pentax_af) {
+        return 0;
+    }
+    return (s & 0x84) != 0x80 || pentax_lens_pos >= sizeof(pentax_lens_rom) ?
+           0xFF : pentax_lens_rom[pentax_lens_pos++];
+}
+
 uint8_t pentax_dpu_xfer(uint8_t out)
 {
     unsigned r = pentax_dpu_cmd & 0x1f;
@@ -393,8 +463,18 @@ uint8_t pentax_dpu_xfer(uint8_t out)
         return 0;
     }
     if (pentax_dpu_cmd & 0x80) {
+        if (r == 0x18 && pentax_dpu_regs[r] & ~out & 0x10) {
+            pentax_lens_pos = 0;                /* RES falls */
+        }
         pentax_dpu_regs[r] = out;
         return 0;
+    }
+    if (pentax_af && r == 0x19) {
+        return (pentax_dpu_regs[r] & 0xE0) | 0x08 | (PENTAX_LENS_C >> 4 & 7) |
+               (PENTAX_LENS_C & 1) << 4;
+    }
+    if (pentax_af && r == 1 && pentax_dpu_regs[0x11] & 1) {
+        return (pentax_reg1 & ~1) | (PENTAX_LENS_C >> 2 & 1);
     }
     if (r == 0) {
         unsigned row = (pentax_dpu_regs[7] >> 2) & 0xF;
@@ -545,6 +625,9 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
     if ((pa & ~3ULL) == 0xD0002038 &&
         ((cs0 ^ PENTAX_GPIO(0xD0002038)) & 0x04)) {
         pentax_dpu_pos = 0;             /* DPU chip select edge */
+    }
+    if ((pa & ~3ULL) == 0xD0002044) {
+        pentax_m100_pos = 0;            /* M100 chip select */
     }
     if ((pa & ~3ULL) == 0xD000201C && (PENTAX_GPIO(0xD000201C) & 0x40)) {
         pentax_sric_cs_seen = true;

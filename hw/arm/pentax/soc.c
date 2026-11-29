@@ -34,6 +34,7 @@ static uint32_t pentax_tmr_count(void)
  * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2,
  * always read set) and INTE, then writes UF = 0, which drops the line
  * here. ponytail: prescaler ignored ((reload + 1) ticks of PENTAX_TMR_HZ).
+ * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware).
  */
 static QEMUTimer *pentax_tmr_t[10];
 static uint8_t *pentax_tmr_mem;           /* io-2c window at 0x2C011000 */
@@ -309,7 +310,10 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                 u->rx[(u->rx_head + u->rx_cnt++) % 64] =
                     u == &pentax_uart[2] && pentax_mcu_selected() ?
                     pentax_mcu_xfer(b) :
-                    u == &pentax_uart[1] ? pentax_dpu_xfer(b) : 0;
+                    u == &pentax_uart[1] ? pentax_dpu_xfer(b) :
+                    u == &pentax_uart[3] && pentax_m100_selected() ?
+                    pentax_m100_xfer(b) :
+                    u == &pentax_uart[0] ? pentax_lens_xfer(b) : 0;
             }
             u->tx_busy = true;
             timer_mod(u->t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -500,7 +504,8 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
 void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
 {
     if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF) &&
-        (pentax_body->tmr_irqs >> ((pa >> 4) & 0xF) & 1)) {
+        ((pentax_body->tmr_irqs | (pentax_af ? 2 : 0)) >> ((pa >> 4) & 0xF) &
+         1)) {
         pentax_tmr_write(w->mem + addr - (pa - 0x2C011000), (pa >> 4) & 0xF,
                          val);
     }
