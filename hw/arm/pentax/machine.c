@@ -24,7 +24,7 @@
  * overrides forces the bits the firmware polls.
  *
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
- *        [,honor-force=0|1][,sensor-image=JPEG][,sensor-raw=FILE]
+ *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
@@ -364,16 +364,6 @@ static void pentax_set_log(Object *obj, const char *v, Error **errp)
     pentax_mmio_log_path = *v ? g_strdup(v) : NULL;
 }
 
-static char *pentax_get_scene(Object *obj, Error **errp)
-{
-    return g_strdup(pentax_scene_path ? pentax_scene_path : "");
-}
-
-static void pentax_set_scene(Object *obj, const char *v, Error **errp)
-{
-    g_free(pentax_scene_path);
-    pentax_scene_path = *v ? g_strdup(v) : NULL;
-}
 
 static char *pentax_get_sraw(Object *obj, Error **errp)
 {
@@ -448,7 +438,7 @@ static char *pentax_get_faces(Object *obj, Error **errp)
     return g_string_free(g, false);
 }
 
-/* "x:y:w:h[/x:y:w:h...]", each in 0..1 of the scene; "" = none */
+/* "x:y:w:h[/x:y:w:h...]", each in 0..1 of the picture area; "" = none */
 static void pentax_set_faces(Object *obj, const char *v, Error **errp)
 {
     g_auto(GStrv) l = g_strsplit(v, "/", 0);
@@ -462,7 +452,7 @@ static void pentax_set_faces(Object *obj, const char *v, Error **errp)
             !(f[n][0] >= 0 && f[n][1] >= 0 && f[n][2] > 0 && f[n][3] > 0 &&
               f[n][0] + f[n][2] <= 1 && f[n][1] + f[n][3] <= 1)) {
             error_setg(errp, "pentax: scene-faces must be x:y:w:h[/...] "
-                       "inside 0..1 of the scene, at most %d faces",
+                       "inside 0..1 of the picture, at most %d faces",
                        PENTAX_MAX_FACES);
             return;
         }
@@ -503,17 +493,13 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "honor-force",
         "1 = blank the LCD while 0x200C5410 bit 0 (forced black) is set");
-    object_class_property_add_str(oc, "sensor-image", pentax_get_scene,
-                                  pentax_set_scene);
-    object_class_property_set_description(oc, "sensor-image",
-        "JPEG shown as the image sensor's picture "
-        "(default: moving colour bars)");
     object_class_property_add_str(oc, "sensor-raw", pentax_get_sraw,
                                   pentax_set_sraw);
     object_class_property_set_description(oc, "sensor-raw",
-        "Bayer frame the still readout writes: u16 LE samples, row-major, "
-        "the body's full stored raw size from a DNG (K-1 II 7392x4950, "
-        "KP 6112x4060)");
+        "the image sensor's Bayer frame (live view and stills): u16 LE "
+        "samples, row-major, a body's full stored raw frame from a DNG "
+        "(K-1 II 7392x4950, KP 6112x4060); default: colour bars in the "
+        "body's frame");
     object_class_property_add_str(oc, "sensor-raw-exposure", pentax_get_rawexp,
                                   pentax_set_rawexp);
     object_class_property_set_description(oc, "sensor-raw-exposure",
@@ -532,13 +518,7 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "scene-focus",
         "with af=1, the lens position at which the subject is sharp, in AF "
         "motor pulses from the infinity end (0-1200, default 400)");
-    object_class_property_add_uint8_ptr(oc, "scene-exposure",
-                                        &pentax_scene_exp,
-                                        OBJ_PROP_FLAG_READWRITE);
-    object_class_property_set_description(oc, "scene-exposure",
-        "1 (default) = the sensor-image / colour bars follow the exposure "
-        "the firmware sets, as if taken at sensor-raw-exposure; 0 = shown "
-        "as is");
+
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",
@@ -548,7 +528,8 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
                                   pentax_set_faces);
     object_class_property_set_description(oc, "scene-faces",
         "faces the live-view face detector reports, as x:y:w:h[/...] in "
-        "0..1 of the scene (default none); settable at run time");
+        "0..1 of the sensor-raw picture area (default none); settable at "
+        "run time");
     object_class_property_add_str(oc, "nand-image", pentax_get_nand,
                                   pentax_set_nand);
     object_class_property_set_description(oc, "nand-image",

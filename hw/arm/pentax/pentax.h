@@ -123,6 +123,7 @@ typedef struct PentaxBody {
     bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */
     bool ae_ppu_wd;                     /* AE wave detection in the PPU */
     double aewd_k;                      /* its scale, a calibration knob */
+    uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
     PentaxCis cis;
 } PentaxBody;
 
@@ -156,12 +157,12 @@ qemu_irq pentax_irq(int gic_id);
 uint32_t pentax_lr(void);
 
 /* machine properties */
-extern uint8_t pentax_osd_top, pentax_honor_force, pentax_scene_exp;
+extern uint8_t pentax_osd_top, pentax_honor_force;
 extern int pentax_ev_q12;
 /* sensor-raw-exposure T:ISO:F */
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
-extern char *pentax_scene_path, *pentax_sraw_path, *pentax_nand_path;
-/* scene-faces: x, y, w, h in 0..1 of the scene */
+extern char *pentax_sraw_path, *pentax_nand_path;
+/* scene-faces: x, y, w, h in 0..1 of the raw's picture area */
 #define PENTAX_MAX_FACES 8
 extern float pentax_faces[PENTAX_MAX_FACES][4];
 extern int pentax_nfaces;
@@ -225,18 +226,14 @@ typedef struct {
 void pentax_jpg_error(j_common_ptr c);
 #endif
 
-/* sensor.c: scene, sensor mock, sensor-raw, B2Y, LV, AE/AWB, PPU */
+/* sensor.c: sensor mock, sensor-raw, B2Y, LV, AE/AWB, PPU */
 extern uint8_t *pentax_sraw;            /* sensor-raw frame, u16 LE */
 extern gsize pentax_sraw_len;
 extern uint32_t pentax_sraw_at;
 uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val);
 void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
 void pentax_sensor_load(void);
-void pentax_scene_row(int y, int w, int h, uint8_t *ycc);
-void pentax_scene_still_row(int y, int w, int h, uint8_t *ycc);
-void pentax_put_scene(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
-                      int w, int h, bool c420,
-                      void (*row)(int y, int w, int h, uint8_t *ycc));
+
 void pentax_lv_picture(void);
 void pentax_ppu_txrx(void);
 

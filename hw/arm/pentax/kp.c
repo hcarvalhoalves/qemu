@@ -165,6 +165,7 @@ static const PentaxBody kp_body = {
      * as-shot EV (scene.jpg: EV 13, P 1/320 F7.1 ISO 200).
      */
     .aewd_k = 8.5,
+    .raw_w = 6112, .raw_h = 4060,
     /*
      * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
      * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2

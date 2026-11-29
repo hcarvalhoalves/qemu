@@ -31,9 +31,8 @@
  * decode; predictor = the same-colour sample two columns left, columns
  * 0/1 the one two rows up, seeded with DEFINIT (dcraw pentax_load_raw;
  * the PEF MakerNote 0x220 table the firmware writes = CODE/LEN). Runs only
- * with sensor-raw and only on the frame pentax_sraw_readout copied (MSA and
- * HSIZE x VSIZE checked): otherwise the buffer holds no picture and the
- * encode just completes as before (CCNT = the decode count +0x4C). RCTL1
+ * on the frame pentax_sraw_readout copied (MSA and HSIZE x VSIZE checked):
+ * otherwise the encode just completes (CCNT = the decode count +0x4C). RCTL1
  * bits 7 and 6 (set by FUN_40285454 from cfg+0x1C and FUN_40285428 from
  * cfg+0x1F) are 1 in the DNG encode (0xC1, DEFINIT 0x2000) and 0 in the
  * PEF one: the firmware puts its own SOF3
@@ -190,20 +189,13 @@ static void pentax_raw_encode(bool lj)
  * ponytail: the decode runs on the host with libjpeg (no fancy
  * upsampling, so each pair is the JPEG's own chroma sample); no
  * decode-time scaling or banding (playback asks for full size).
- * Once a sensor-raw frame is in the guest (pentax_sraw_at), the encoder
- * compresses its input planes: Y at JIMGAY +0x430 (pitch +0x410), Cb,Cr
- * pairs at JIMGACB +0x434 (pitch +0x414, every other line for 4:2:0),
+ * The encoder compresses its input planes: Y at JIMGAY +0x430 (pitch
+ * +0x410), Cb,Cr pairs at JIMGACB +0x434 (pitch +0x414, every other line
+ * for 4:2:0),
  * which the board's B2Y development (pentax_develop) and the XCH/IZA copies
  * of it filled: main = YW0, preview = the XCH copy of YW1, thumbnail =
  * the IZA resize of that copy. ponytail: a 4:4:4 (JPMODE 0) input is read
  * as 4:2:2 (no still uses it).
- * Without one, the encoder ignores its input planes and compresses the
- * sensor scene at the still's exposure (pentax_scene_still_row) at the
- * asked size; no Custom Image, WB or crop. It then writes that scene into
- * its input planes (pitch +0x410/+0x414, 4:2:x per JPMODE), standing in
- * for the development: the capture review (mode 4) shows the 720x480
- * preview the encoder read (0xB7475800 here, its XCH 6 copy of B2Y YW1),
- * via XCH 6/1 to 4:2:0 and a CPU copy to the Vram.
  * Without libjpeg the codec only completes.
  */
 static uint32_t pentax_jpg_sta;
@@ -281,7 +273,7 @@ static void pentax_jpg_encode(void)
     struct jpeg_error_mgr je;
     unsigned char *out = NULL;
     unsigned long n = 0;
-    unsigned int q[2][64], i, y;
+    unsigned int q[2][64], i;
 
     if (!w || !h) {
         return;
@@ -314,33 +306,23 @@ static void pentax_jpg_encode(void)
     c.comp_info[0].v_samp_factor = m == 2 ? 2 : 1;  /* 4:2:0 */
     jpeg_start_compress(&c, TRUE);
     while (c.next_scanline < eh) {
-        y = c.next_scanline;
-        if (pentax_sraw_at) {                 /* the guest's planes */
-            uint32_t sy = (uint64_t)y * h / eh;
+        uint32_t sy = (uint64_t)c.next_scanline * h / eh;
 
-            PENTAX_RD(PENTAX_W20(0x24138430) +
-                      (hwaddr)sy * PENTAX_W20(0x24138410), yl, w);
-            PENTAX_RD(PENTAX_W20(0x24138434) + (hwaddr)(m == 2 ? sy / 2 : sy) *
-                      PENTAX_W20(0x24138414), cl, w & ~1);
-            for (i = 0; i < ew; i++) {
-                uint32_t sx = (uint64_t)i * w / ew;
+        PENTAX_RD(PENTAX_W20(0x24138430) +
+                  (hwaddr)sy * PENTAX_W20(0x24138410), yl, w);
+        PENTAX_RD(PENTAX_W20(0x24138434) + (hwaddr)(m == 2 ? sy / 2 : sy) *
+                  PENTAX_W20(0x24138414), cl, w & ~1);
+        for (i = 0; i < ew; i++) {
+            uint32_t sx = (uint64_t)i * w / ew;
 
-                row[3 * i] = yl[sx];
-                row[3 * i + 1] = cl[sx & ~1];
-                row[3 * i + 2] = cl[sx | 1];
-            }
-        } else {
-            pentax_scene_still_row(y, ew, eh, row);
+            row[3 * i] = yl[sx];
+            row[3 * i + 1] = cl[sx & ~1];
+            row[3 * i + 2] = cl[sx | 1];
         }
         jpeg_write_scanlines(&c, &rp, 1);
     }
     jpeg_finish_compress(&c);
     jpeg_destroy_compress(&c);
-    if (!pentax_sraw_at) {
-        pentax_put_scene(PENTAX_W20(0x24138430), PENTAX_W20(0x24138410),
-                         PENTAX_W20(0x24138434), PENTAX_W20(0x24138414), w, h,
-                         m == 2, pentax_scene_still_row);
-    }
     /* JCODSV 0: count only */
     PENTAX_WR(PENTAX_W20(0x24138440), out,
               MIN(n, (uint64_t)PENTAX_W20(0x24138458) * 512));
@@ -419,7 +401,7 @@ void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
             stl_le_p(pentax_w20 + 0xE0060, PENTAX_W20(0x200E004C)); /* CCNT */
             if ((val & 0x700) == 0x600) {
                 pentax_raw_decode8();
-            } else if (!(val & 0x400) && pentax_sraw) {
+            } else if (!(val & 0x400)) {
                 cpu_disable_ticks();    /* host codec time is not guest time */
                 pentax_raw_encode(val & 0xC0);
                 cpu_enable_ticks();
