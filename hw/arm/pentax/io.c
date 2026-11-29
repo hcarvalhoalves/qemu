@@ -63,9 +63,10 @@ static struct {
  * 0xBC + n (n >= 24: ch 0x18 -> 0xD4, ch 30 -> 0xDA; 20-23 not seen).
  * Reset: all masked (likely; B and A only ever clear the bits they use,
  * 0x402c1bcc / 0x40017934). ponytail: only ch 0x11 (Sshs) and the pulsed
- * ch 0x18 (AE-sensor VSYNC, sensor.c) and ch 30 (the sensor-side "process
+ * ch 0x18 (AE-sensor VSYNC, sensor.c), ch 30 (the sensor-side "process
  * done" line at each LV frame end on the bodies that wait for it,
- * PentaxBody.lv_exiu_pulse) have a wire, and ch 0x10 (the AF motor's
+ * PentaxBody.lv_exiu_pulse) and ch 7 (the KP's PPU INT0, AE wave detection
+ * done, PentaxBody.ae_ppu_wd) have a wire, and ch 0x10 (the AF motor's
  * encoder edges, af.c; A polls its raw bit and raises no interrupt). */
 #define PENTAX_EXIU_SSHS 0x11
 static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
@@ -73,7 +74,7 @@ static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
 static void pentax_exiu_update(void)
 {
     static const uint8_t ch[] = { PENTAX_EXIU_SSHS, PENTAX_EXIU_AE,
-                                  PENTAX_EXIU_PPU };
+                                  PENTAX_EXIU_PPU, PENTAX_EXIU_INT0 };
 
     for (int i = 0; i < ARRAY_SIZE(ch); i++) {
         qemu_set_irq(pentax_irq(ch[i] < 20 ? 0xAC + ch[i] : 0xBC + ch[i]),

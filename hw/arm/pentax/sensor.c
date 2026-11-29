@@ -1344,8 +1344,14 @@ static void pentax_aeawb(void)
 static uint32_t pentax_aes_reg[0x80], pentax_aes_lat[0x80];
 static QEMUTimer *pentax_aes_t;
 
+static void pentax_aewd_frame(void);
+
 static void pentax_aes_vsync(void *opaque)
 {
+    if (pentax_body->ae_ppu_wd && pentax_aes_lat[0x31]) {
+        pentax_aewd_frame();            /* the frame that just ended */
+        pentax_exiu_pulse(PENTAX_EXIU_INT0);
+    }
     pentax_exiu_pulse(PENTAX_EXIU_AE);
     timer_mod(pentax_aes_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               67 * SCALE_MS);
@@ -1370,6 +1376,9 @@ static void pentax_aes_wr(hwaddr pa, uint64_t val)
     if (r < ARRAY_SIZE(pentax_aes_reg)) {
         pentax_aes_reg[r] = ldl_le_p(b + 2);
     }
+    if (pentax_body->ae_ppu_wd && r == 0x31) {     /* KP: batch complete */
+        memcpy(pentax_aes_lat, pentax_aes_reg, sizeof(pentax_aes_lat));
+    }
     if (!pentax_aes_t) {
         pentax_aes_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_aes_vsync,
                                     NULL);
@@ -1382,10 +1391,17 @@ static void pentax_aes_wr(hwaddr pa, uint64_t val)
  * readout-mode sensitivity x AFE gain, the inverse of the firmware's split
  * (FUN_404BA284, tables at 0x40A4B2B0 / 0x40A4B370 / 0x40A3CB13).
  */
-static double pentax_aes_exposure(void)
+static int pentax_aes_num(void)     /* 7 x flicker + readout mode m */
 {
     static const uint8_t num[14] = {0, 1, 2, 3, 7, 8, 9, 10, 14, 15, 16, 17,
                                     5, 6};
+    uint32_t r10 = pentax_aes_lat[0x10] & 0x1F;
+
+    return r10 < ARRAY_SIZE(num) ? num[r10] : 0;
+}
+
+static double pentax_aes_exposure(void)
+{
     static const uint32_t line_ns[4] = {13370, 21370, 32037, 117370};
     static const uint32_t t0_ns[4] = {7667, 15667, 26333, 111667};
     static const uint32_t per_us[3][4] = {      /* flicker 0, 1, 2 */
@@ -1396,8 +1412,8 @@ static double pentax_aes_exposure(void)
     static const double sens[4] = {2.07, 5.38, 8.44, 40};
     static const double cds[4] = {1, M_SQRT1_2, M_SQRT2, 2};
     const uint32_t *r = pentax_aes_lat;
-    uint32_t r10 = r[0x10] & 0x1F, r12 = r[0x12], r31 = r[0x31];
-    int n = r10 < ARRAY_SIZE(num) ? num[r10] : 0, m = MIN(n % 7, 3);
+    uint32_t r12 = r[0x12], r31 = r[0x31];
+    int n = pentax_aes_num(), m = MIN(n % 7, 3);
     int fl = MIN(n / 7, 2);
     double t;
 
@@ -1413,6 +1429,14 @@ static double pentax_aes_exposure(void)
     }
     return MAX(t, 60 * 37.037e-9) * sens[m] * cds[r31 >> 12 & 3] *
            pow(10, (r31 & 0x7FF) * 0.0342 / 20);
+}
+
+/* scene light (12-bit) to AE-sensor signal (14-bit, black-free) */
+static double pentax_aes_k(void)
+{
+    return 4.0 * pentax_aes_exposure() * PENTAX_AES_K * pentax_ev_q12 / 4096 *
+           pentax_sraw_f * pentax_sraw_f /
+           (pentax_sraw_t * pentax_sraw_iso / 100);
 }
 
 static void pentax_aes_frame(void)
@@ -1440,9 +1464,7 @@ static void pentax_aes_frame(void)
         2 * w) {
         return;
     }
-    k = 4.0 * pentax_aes_exposure() * PENTAX_AES_K * pentax_ev_q12 / 4096 *
-        pentax_sraw_f * pentax_sraw_f /
-        (pentax_sraw_t * pentax_sraw_iso / 100);
+    k = pentax_aes_k();
     cpu_disable_ticks();                /* host time is not guest time */
     for (x = 0; x < 69; x++) {          /* scene row x, column y (of h) */
         uint8_t sc[512 * 3];
@@ -1470,6 +1492,72 @@ static void pentax_aes_frame(void)
                 line[x] = cpu_to_le16(64 + lrint(MIN(v, 0x3FFF - 64)));
             }
             PENTAX_WR(a[n] + (hwaddr)j * pl, line, w * 2);
+        }
+    }
+    cpu_enable_ticks();
+}
+
+/*
+ * KP (PentaxBody.ae_ppu_wd): the AE sensor's wave detection runs in the
+ * PPU, not in software on PWCH0/1 frames as on the K-1 II (FACT, Ghidra and
+ * traces of B). Per metering frame AeSensorService (metering loop
+ * FUN_40668a30) queues a PPU read (FUN_40668774: header 01 01 00 00 02 00
+ * 00 00, register 0x20000, flags 0xB10 = sent on event class 0x10 with a
+ * reply event) of +0x9BBC bytes (0x2E0C; +0x9BC0 for type 3) into its
+ * frame buffer. The PPU driver (FUN_407061b0) sends class-0x10 requests on
+ * GIC 0xB3, EXIU ch 7 ("pcExtIntPortInt0"), which AeSensorService also
+ * counts (FUN_40664ed8). The reply reaches AeSensorPPUControlService's
+ * driver 0x13A (FUN_409fe148) as event 0x120B001 -> flag 0x4000, which
+ * FUN_40667334 polls with no timeout. WaveCorrect (FUN_409dbf38) reads the
+ * result: a 12-byte header, then four planes (R, Gr, Gb, B: INF) of rows
+ * of 32 u16, 30 cells and two black cells (columns 30-31, subtracted for
+ * type 1), into a 45 x 30 grid. Rows per plane by type: 0 and 1: 45, one
+ * per grid row; 2: 46 (rows 1-22 -> grid 2k - 1, rows 23-45 -> 2(k - 23));
+ * 3: 10 (rows 1-4 -> grid 10k - 5.., rows 5-9 -> 10(k - 5).., 5 grid rows
+ * each); row 0 of types 2 and 3 is not read.
+ * Model: at each AE VSYNC (after the first batch) the board fills that
+ * buffer from the frame just ended and raises INT0; a PPU read of register
+ * 0x20000 returns it. Cell = the K-1 II model's black-free signal
+ * (pentax_aes_k: the same AFE, its register set-up traced identical) times
+ * PentaxBody.aewd_k, clipped to 0xFFFF; the type taken as the latched
+ * readout mode m, the registers latched at the batch's last write (0x31;
+ * the KP never re-arms PWCH0). ponytail: the 0x24xx window registers are
+ * not decoded (30 x 45 cells over the whole scene, one scene pixel per
+ * cell), black 0, the header 0; the grid orientation (cell column = scene
+ * row, grid row = scene column from the right, as the K-1 II's sensor) is
+ * INF (a shot's AEMeteringSegments come out the scene's way round).
+ */
+static uint8_t pentax_aewd[12 + 4 * 46 * 64];
+static uint32_t pentax_aewd_off;
+
+static void pentax_aewd_frame(void)
+{
+    static const uint8_t rows[4] = {45, 45, 46, 10}, fld[4] = {0, 0, 23, 5};
+    static const uint8_t rep[4] = {1, 1, 1, 5};
+    int t = MIN(pentax_aes_num() % 7, 3), c, r, p, q[4];
+    double k = pentax_aes_k() * pentax_body->aewd_k;
+
+    memset(pentax_aewd, 0, sizeof(pentax_aewd));
+    cpu_disable_ticks();                /* host time is not guest time */
+    for (c = 0; c < 30; c++) {          /* cell column = scene row */
+        uint8_t sc[45 * 3];
+
+        if (!pentax_geo) {
+            pentax_scene_row(c, 45, 30, sc);
+        }
+        for (r = fld[t] ? 1 : 0; r < rows[t]; r++) {
+            int o = (!fld[t] ? r : r < fld[t] ? 2 * r - 1 : 2 * (r - fld[t])) *
+                    rep[t] + rep[t] / 2;     /* grid row, the run's centre */
+
+            if (pentax_geo) {
+                pentax_raw_cell(44 - o, 45, c, 30, 16, 1, q);
+            } else {
+                pentax_scene_lin(sc + 3 * (44 - o), 1, q);
+            }
+            for (p = 0; p < 4; p++) {
+                stw_le_p(pentax_aewd + 12 + (p * rows[t] + r) * 64 + c * 2,
+                         MIN(lrint(q[p] * k), 0xFFFF));
+            }
         }
     }
     cpu_enable_ticks();
@@ -1611,6 +1699,12 @@ static void pentax_ppu_done(void)
     PENTAX_RD(ldl_le_p(c + 0x18), tx, 6);         /* ch2 source */
     if (n == 8) {
         pentax_ppu_rd = tx[0] == 1 && tx[1] == 1 ? ldl_le_p(tx + 2) : 0;
+        pentax_aewd_off = 0;
+    } else if (pentax_body->ae_ppu_wd && pentax_ppu_rd == 0x20000) {
+        uint32_t m = MIN(n, sizeof(pentax_aewd) - pentax_aewd_off);
+
+        memcpy(z, pentax_aewd + pentax_aewd_off, m);   /* AE wave detect */
+        pentax_aewd_off += m;
     } else {
         for (i = 0; i < pentax_body->nppu; i++) {
             const PentaxPpuReply *r = &pentax_body->ppu[i];

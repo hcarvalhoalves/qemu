@@ -121,6 +121,8 @@ typedef struct PentaxBody {
     bool lv_exiu_pulse;                 /* EXIU ch 30 pulse per LV frame */
     bool jpeg_rate_size;                /* rate passes use +0x1C/+0x18 size */
     bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */
+    bool ae_ppu_wd;                     /* AE wave detection in the PPU */
+    double aewd_k;                      /* its scale, a calibration knob */
     PentaxCis cis;
 } PentaxBody;
 
@@ -186,6 +188,7 @@ extern uint32_t pentax_af_focus;
 void pentax_af_wr(hwaddr pa);
 #define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
 #define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
+#define PENTAX_EXIU_INT0 7          /* PPU INT0, GIC 0xB3 */
 #define PENTAX_EXIU_AFM 0x10        /* AF motor encoder edge (polled) */
 void pentax_exiu_pulse(int ch);
 void pentax_kbd_init(void);

@@ -152,6 +152,19 @@ static const PentaxBody kp_body = {
      */
     .jpeg_rate_size = true,
     /*
+     * The viewfinder AE sensor: the same AFE as the K-1 II's (the same
+     * register set-up on the SPI unit, traced), its VSYNC on EXIU ch 0x18,
+     * but the wave detection in the PPU (sensor.c, pentax_aewd_frame).
+     * AeSensorService only runs with a non-zero board ID (k1hle BID).
+     */
+    .ae_afe_spi = true,
+    .ae_ppu_wd = true,
+    /*
+     * ponytail: fitted, the calibration knob: P at scene-ev 0 meters the
+     * as-shot EV (scene.jpg: EV 13, P 1/320 F7.1 ISO 200).
+     */
+    .aewd_k = 8.5,
+    /*
      * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
      * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2
      * (FUN_40607b94), frames reg 3 (1 at the one traced long step; a high
