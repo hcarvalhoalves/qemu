@@ -1846,7 +1846,7 @@ static void pentax_ahip_frame(void)
         return;
     }
     in = g_malloc(w1 ?: 1);
-    cin = g_malloc(w1 + 1);                    /* CbCr pairs, odd w1 */
+    cin = g_malloc0(w1 + 1);                   /* CbCr pairs, odd w1 */
     sum = g_new(uint32_t, w1 ?: 1);
     out = g_malloc(w ?: 1);
     for (y = 0; w1 >= w && h1 >= h && w <= 4096 && w1 <= 8192 && y < h; y++) {
