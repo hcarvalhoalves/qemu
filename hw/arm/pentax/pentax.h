@@ -186,6 +186,7 @@ extern uint32_t pentax_af_focus;
 void pentax_af_wr(hwaddr pa);
 #define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
 #define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
+#define PENTAX_EXIU_AFM 0x10        /* AF motor encoder edge (polled) */
 void pentax_exiu_pulse(int ch);
 void pentax_kbd_init(void);
 

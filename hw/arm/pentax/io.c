@@ -65,7 +65,8 @@ static struct {
  * 0x402c1bcc / 0x40017934). ponytail: only ch 0x11 (Sshs) and the pulsed
  * ch 0x18 (AE-sensor VSYNC, sensor.c) and ch 30 (the sensor-side "process
  * done" line at each LV frame end on the bodies that wait for it,
- * PentaxBody.lv_exiu_pulse) have a wire. */
+ * PentaxBody.lv_exiu_pulse) have a wire, and ch 0x10 (the AF motor's
+ * encoder edges, af.c; A polls its raw bit and raises no interrupt). */
 #define PENTAX_EXIU_SSHS 0x11
 static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
 

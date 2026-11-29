@@ -102,7 +102,11 @@ static void af_udc_wr(AfUdc *u, hwaddr pa)
  * equal (FUN_40040280 / FUN_4004025c). The pulses count down reload timer
  * ch2 in event-count mode (ctrl 0xC8F, reload 0xFFFF, AfDriver +0x6c;
  * soc.c) and UDC3, which AfMotor reads on its control tick (timer ch5,
- * GIC 0x85). AfMotor takes up gear backlash before it stops: a drive of
+ * GIC 0x85). Each tick AfMotor also polls EXIU ch 0x10's raw request
+ * (EIRAWREQSTA bit 16, vtable FUN_40017a10) and clears it (FUN_40017a28);
+ * if no edge was seen while the count moved for 20 ms (30 in some modes,
+ * FUN_40050858) it stops the drive as stalled (FUN_40050928 ->
+ * FUN_4005081c). AfMotor takes up gear backlash before it stops: a drive of
  * 0x17 pulses back after each move (AfBacklashDriveSequence FUN_4005258c).
  * INF: 0x201 is the idle level, so a channel drives by the fraction of time
  * it is not at it; ch1 driving counts UDC3 up and moves the lens towards
@@ -155,6 +159,7 @@ void pentax_af_motor(void)
     n = floor(m) - floor(af_motor);
     if (af_mt && n) {
         pentax_tmr_pulse(2, abs(n));
+        pentax_exiu_pulse(PENTAX_EXIU_AFM);
         af_udc_count(&af_udc[1], 2 * n);
         af_irq();
     }
