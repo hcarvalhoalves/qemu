@@ -447,10 +447,18 @@ uint8_t pentax_lens_xfer(uint8_t out)
 {
     uint8_t s = pentax_dpu_regs[0x18];
 
-    if (!pentax_af) {
+    /*
+     * Outside a lens session ch0 also carries A's external-flash (AfLight)
+     * traffic (FUN_400a8f2c, GIC 0x1B). FACT: with 0xFF there the flash
+     * looks present, AfLight waits 1 s per AF cycle (EX_LIGHT_COM_ERROR) and
+     * its handler, interrupting a lens ROM read on the same channel, spun
+     * for ever on RDRF; with 0 (no flash) neither happens. INF: an empty
+     * hot shoe reads 0.
+     */
+    if (!pentax_af || (s & 0x84) != 0x80) {
         return 0;
     }
-    return (s & 0x84) != 0x80 || pentax_lens_pos >= sizeof(pentax_lens_rom) ?
+    return pentax_lens_pos >= sizeof(pentax_lens_rom) ?
            0xFF : pentax_lens_rom[pentax_lens_pos++];
 }
 
