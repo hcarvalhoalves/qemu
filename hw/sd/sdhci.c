@@ -738,7 +738,14 @@ static void get_adma_description(SDHCIState *s, ADMADescr *dscr)
          * The spec does not specify endianness of descriptor table.
          * We currently assume that it is LE.
          */
-        dscr->addr = (hwaddr)extract64(adma2, 32, 32) & ~0x3ull;
+        /*
+         * pentax-k1ii: no 4-byte mask. The K-1 II FAT layer DMAs the
+         * sector-aligned part of an unaligned read straight to buf + head
+         * (e.g. buf + 0x1fe), which its card host honours byte-exact.
+         * ponytail: changes every board in this tree; make it an SDHCI
+         * property if this patch ever has to coexist with upstream boards.
+         */
+        dscr->addr = (hwaddr)extract64(adma2, 32, 32);
         dscr->length = (uint16_t)extract64(adma2, 16, 16);
         dscr->attr = (uint8_t)extract64(adma2, 0, 7);
         dscr->incr = 8;
