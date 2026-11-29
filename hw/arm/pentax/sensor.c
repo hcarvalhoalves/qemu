@@ -1113,33 +1113,46 @@ static void pentax_aeawb(void)
  *    loop FUN_40586BF0 runs only with it, and FUN_40581CE8 waits up to 1 s
  *    for one ("[ASS] AFE VSYNC ERROR"). Without it P showed no Tv/Av and a
  *    viewfinder P still never released.
- *  - Frames: PRO write units PWCH0/1 (trim units 0/1: 152 samples, 10
- *    lines in metering, 40 at boot; PWLSIZE 0x260 = two lines, PWCH1 one
- *    line after PWCH0), started once (TRG xx01) and then one frame per VD
- *    into four rotating buffers; the service waits for both ends (events
- *    0x80000013/14 -> flag 0x10, FUN_405835D4) with a 1 s timeout
- *    ("WaitForProcess() NG PATTERN:0x10"). FUN_406E3568 reads them as u16
- *    lines of 152: 2x2 cells (line 0: s0+s2, s1+s3; line 1 the same) from
- *    column 18, 30 cells, three more (columns 138-149) as the black level,
- *    rows 2-19, into a 45 x 30 grid transposed with the rows reversed.
+ *  - Frames: PRO write units PWCH0/1 (trim units 0/1: 152 samples, PWLSIZE
+ *    0x260 = two lines, PWCH1 one line after PWCH0), started once (TRG
+ *    xx01) and then one frame per VD into four rotating buffers; the
+ *    service waits for both ends (events 0x80000013/14 -> flag 0x10,
+ *    FUN_405835D4) with a 1 s timeout ("WaitForProcess() NG PATTERN:0x10").
+ *    Per frame it writes the AFE batch, then the PWCH0/1 addresses and the
+ *    trim height: 10 lines per unit in mode m 3, 50 / 100 / 402 in m 2 / 1
+ *    / 0 (brighter scenes). The wave-detect type (FUN_406E4A98, geometry
+ *    table at 0x40A4EBF8: 120 samples x 720 / 180 / 90 / 18 lines for types
+ *    0-3) reads from line y0 = lines / 10 (descriptor +0x10) on: type 3
+ *    (FUN_406E3568) 2x2 cells from column 18, 30 cells, columns 138-149 as
+ *    the black level; types 0-2 (FUN_406E3E20) also subtract the dark rows
+ *    above y0 per column, so image there zeroed every cell (P crept
+ *    instead of metering in bright light). The cells go through
+ *    FUN_406E2200 (per-cell gain) to FUN_404BAC98 (log grid) and
+ *    FUN_404B826C, whose result (+0x13C, 0x100 per EV of signal) the loop
+ *    drives to +0x140 (0xE00). Its exposure belief per frame (state +0x24
+ *    type, +0x2C gain x 8190, +0x30 integration in us, times the type's
+ *    1 / 4 / 8 / 40 at 0x40A4B390) matched the inverted registers.
  * Model: the AE VSYNC runs on its own 67 ms clock once the AFE got its
  * first register; at each VD frame end free-running PWCH0/1 get the frame:
  * sample = 64 + light x 4 x exposure x PENTAX_AES_K, light the 12-bit
- * black-free scene RGGB at that cell of a 69 x (lines / 2) grid, rotated as
- * the firmware reads it (x -> scene row, y -> scene column from the right),
- * of the sensor-raw picture or else the scene (pentax_scene_lin), as shot
- * at sensor-raw-exposure, times scene-ev; columns 138 and up are black.
+ * black-free scene RGGB at that cell of a 69 x (image lines / 2) grid,
+ * rotated as the firmware reads it (x -> scene row, y -> scene column from
+ * the right), of the sensor-raw picture or else the scene
+ * (pentax_scene_lin), as shot at sensor-raw-exposure, times scene-ev; the
+ * first lines / 10 lines and columns 138 and up are black. The exposure
+ * uses the registers latched when PWCH0 is re-armed (the batch is complete
+ * then; the board's VD could fall inside a batch and mix two frames').
  * ponytail: CFA R G / G B, 14 bits (the trims clip at 0x3FFF), black 64,
- * the register meanings above and the latency (none: the registers at the
- * frame end apply) are INF, the period is the board's VD. The metering
- * does not converge yet: the firmware's measured value (FUN_404BB190,
- * +0x13C) sits at its clip limits for any PENTAX_AES_K and scene-ev, so P
- * meters but does not follow the scene (see EMULATION.md). PENTAX_AES_K is
- * the calibration knob (AeSensor.bin, the firmware's AE-sensor calibration,
- * is not on the A: drive).
+ * the register meanings and the latch point are INF, the period is the
+ * board's VD. Readout modes m 0-2 are worth 2.07, 5.38, 8.44 x, not the
+ * firmware's 1, 4, 8: fitted so that each mode converges to the same
+ * brightness (the firmware's per-mode factor in +0x13C, or AeSensor.bin,
+ * its AE-sensor calibration, which is not on the A: drive). PENTAX_AES_K
+ * is the calibration knob: P at scene-ev 0 meters the as-shot EV
+ * (scene.jpg: 1/125 F8 ISO 100, EV 13; P gave 1/400 F8 ISO 200 at 0.1).
  */
-#define PENTAX_AES_K 1e-2
-static uint32_t pentax_aes_reg[0x80];
+#define PENTAX_AES_K 0.066
+static uint32_t pentax_aes_reg[0x80], pentax_aes_lat[0x80];
 static QEMUTimer *pentax_aes_t;
 
 static void pentax_aes_vsync(void *opaque)
@@ -1154,6 +1167,9 @@ static void pentax_aes_wr(hwaddr pa, uint64_t val)
     uint8_t b[6];
     unsigned i, r;
 
+    if (pa == 0x2004491C) {             /* PWCH0 re-armed: batch complete */
+        memcpy(pentax_aes_lat, pentax_aes_reg, sizeof(pentax_aes_lat));
+    }
     if (!pentax_body->ae_afe_spi || pa != 0xD0005018 || (val & 0x1F) != 6 ||
         !(PENTAX_GPIO(0xD0005000) >> 30 & 1)) {
         return;
@@ -1188,10 +1204,10 @@ static double pentax_aes_exposure(void)
         {40004, 40005, 40014, 40023},
         {33413, 33402, 33415, 33451},
     };
-    static const double sens[4] = {1, 4, 8, 40}, cds[4] = {1, M_SQRT1_2,
-                                                           M_SQRT2, 2};
-    uint32_t r10 = pentax_aes_reg[0x10] & 0x1F, r31 = pentax_aes_reg[0x31];
-    uint32_t r12 = pentax_aes_reg[0x12];
+    static const double sens[4] = {2.07, 5.38, 8.44, 40};
+    static const double cds[4] = {1, M_SQRT1_2, M_SQRT2, 2};
+    const uint32_t *r = pentax_aes_lat;
+    uint32_t r10 = r[0x10] & 0x1F, r12 = r[0x12], r31 = r[0x31];
     int n = r10 < ARRAY_SIZE(num) ? num[r10] : 0, m = MIN(n % 7, 3);
     int fl = MIN(n / 7, 2);
     double t;
@@ -1202,8 +1218,8 @@ static double pentax_aes_exposure(void)
     } else {                    /* whole periods less a start line */
         int lp = (per_us[fl][m] * 1000 + line_ns[m] / 2) / line_ns[m];
 
-        t = ((double)lp * ((pentax_aes_reg[0x13] & 0x3FF) + 1) -
-             (int)(pentax_aes_reg[0x11] >> 8 & 0xFF1FFF) - 2) *
+        t = ((double)lp * ((r[0x13] & 0x3FF) + 1) -
+             (int)(r[0x11] >> 8 & 0xFF1FFF) - 2) *
             line_ns[m] * 1e-9 + t0_ns[m] * 1e-9;
     }
     return MAX(t, 60 * 37.037e-9) * sens[m] * cds[r31 >> 12 & 3] *
@@ -1212,7 +1228,7 @@ static double pentax_aes_exposure(void)
 
 static void pentax_aes_frame(void)
 {
-    static int lin[69][256][4];         /* scene RGGB per cell */
+    static int lin[69][512][4];         /* scene RGGB per cell */
     uint32_t a[2];
     uint16_t line[512];
     int w = 0, h = 0, pl = 0, n, j, x;
@@ -1231,7 +1247,7 @@ static void pentax_aes_frame(void)
         pl = PENTAX_W20(0x20044920 + n * 0x100);
     }
     if (!pentax_body->ae_afe_spi || w < 140 || w > ARRAY_SIZE(line) ||
-        !h || h > 256 || pl != 4 * w || MAX(a[0], a[1]) - MIN(a[0], a[1]) !=
+        !h || h > 512 || pl != 4 * w || MAX(a[0], a[1]) - MIN(a[0], a[1]) !=
         2 * w) {
         return;
     }
@@ -1240,7 +1256,7 @@ static void pentax_aes_frame(void)
         (pentax_sraw_t * pentax_sraw_iso / 100);
     cpu_disable_ticks();                /* host time is not guest time */
     for (x = 0; x < 69; x++) {          /* scene row x, column y (of h) */
-        uint8_t sc[256 * 3];
+        uint8_t sc[512 * 3];
 
         if (!pentax_geo) {
             pentax_scene_row(x, h, 69, sc);
@@ -1256,10 +1272,11 @@ static void pentax_aes_frame(void)
     for (n = 0; n < 2; n++) {
         for (j = 0; j < h; j++) {
             int y = 2 * j + (a[n] > MIN(a[0], a[1]));   /* frame line */
+            int ys = (y - h / 5) * 2 * h / (2 * h - h / 5);  /* image line */
 
             for (x = 0; x < w; x++) {
-                double v = x < 138 ? lin[x / 2][h - 1 - y / 2][(y & 1) * 2 +
-                                                              (x & 1)] * k : 0;
+                double v = x < 138 && ys >= 0 ?
+                    lin[x / 2][h - 1 - ys / 2][(ys & 1) * 2 + (x & 1)] * k : 0;
 
                 line[x] = cpu_to_le16(64 + lrint(MIN(v, 0x3FFF - 64)));
             }
