@@ -20,13 +20,23 @@
  * reload ignored for the count; interrupts only on the channels the body
  * lists (below).
  * PENTAX_TMR_HZ is the calibration knob.
+ * Two reads never return the same value: TCG can run the code between two
+ * reads within one 37 ns tick, and A's elapsed time (FUN_400298F0, ts - now
+ * - 1 when now >= ts) then wraps to 159 s, so AfMotor's stall check
+ * (FUN_4005087C, ts just set by FUN_400508C0) stopped drives at random.
  */
 #define PENTAX_TMR_HZ 27000000ULL
 
 static uint32_t pentax_tmr_count(void)
 {
-    return ~(uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                               PENTAX_TMR_HZ, NANOSECONDS_PER_SECOND);
+    static uint32_t last;
+    uint32_t v = ~(uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                     PENTAX_TMR_HZ, NANOSECONDS_PER_SECOND);
+
+    if ((int32_t)(v - last) >= 0) {
+        v = last - 1;                   /* down counter: one tick at least */
+    }
+    return last = v;
 }
 
 /*
