@@ -77,9 +77,10 @@
  *    - At CaptureBayer's entry (FUN_40389180, r1 = the shot's recipe): +0
  *      shutter time in us, +4 f-number x 100. The recipe holds APEX codes,
  *      code = 8 x APEX + 68: Tv at +0x0C, Av at +0x10 (FACT, recipe dumps:
- *      Tv 0x7C 1/125, 0x81 1/200; Av 0x74 F8, 0x79 F10); +0xC the ISO,
- *      from the u16 Sv code after Tv, ISO = 100 x 2^((code - 32) / 8)
- *      (FACT, K-1 II dumps: 0x20 ISO 100, 0x28 200, 0x30 400, 0x38 800).
+ *      Tv 0x7C 1/125, 0x81 1/200; Av 0x74 F8, 0x79 F10). The ISO, from
+ *      the u16 Sv code after Tv, ISO = 100 x 2^((code - 32) / 8) (FACT,
+ *      K-1 II dumps: 0x20 ISO 100, 0x28 200, 0x30 400, 0x38 800), is only
+ *      logged.
  *    - +8 f-number x 100 of the aperture the LV AE believes the lens is
  *      at, cfg +0x88 (u16, 8 x Av; 0x30 in M at F8, 0x14 in P = wide
  *      open): read at each LV AE run (FUN_40235dfc, cfg = [r0 + 8]) and
@@ -376,9 +377,6 @@ static void hit(unsigned int vcpu, void *ud)
         g_byte_array_append(b, (guint8 *)m, 8);
         qemu_plugin_write_memory_hwaddr(0x1f000000, b);
         iso = lrint(100 * exp2(((int)(tv >> 16 & 0xff) - 32) / 8.0));
-        g_byte_array_set_size(b, 0);
-        g_byte_array_append(b, (guint8 *)&iso, 4);
-        qemu_plugin_write_memory_hwaddr(0x1f00000c, b);
         g_autofree char *s = g_strdup_printf(
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             iso);
