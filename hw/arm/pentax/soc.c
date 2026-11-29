@@ -530,6 +530,89 @@ static void pentax_uart_init(void)
     memory_region_add_subregion(get_system_memory(), 0x2C090000, mr);
 }
 
+/* ---- Audio DMA: AudioMacro 0x2C080000 on HDMAC0 0x2C020000 -------------
+ * FACT (K-1 II B, AudioDriver FUN_408bcc24 record / FUN_408bcfa8 play,
+ * DmaControlDriverFactory, register dumps in movie mode): channel n at
+ * 0x2C020010 + 0x10 n (CONFA +0, CONFB +4, SRC +8, DST +0xC) is started
+ * with CONFA EB (bit 31), IS (28-24) = 0x10 / 0x12 / 0x14 for AudioMacro
+ * port 0-2 record (SRC its FIFO 0x2C080100) or 0x11 / 0x13 / 0x15 play,
+ * BC (19-16) / TC (15-0) = blocks / beats - 1, CONFB TW (29-28) 2 = words,
+ * CI (19) completion interrupt; GIC 0x8F + n. Movie LV keeps one record
+ * buffer of 0x1680 bytes in flight (AudioService state 0xC, re-armed from
+ * the completion, FUN_405066d4); recording starts only once a stop
+ * (state 0xD) has seen its buffer complete (state 1, FUN_40505358 tested
+ * by LiveViewService FUN_405accf4), so without this no movie started.
+ * The transfer ends after its bytes at 48 kHz, 2 x 16 bit (INF: 0x1680
+ * bytes = 30 ms); record buffers get silence (zeros). End: SS (CONFB
+ * 18-16) = 5, EB clears, SRC / DST advance unless fixed (FS 27 / FD 26),
+ * the IRQ rises with CI; a CONFB write sets it to SS != 0 (as HDMAC1 for
+ * the PPU, sensor.c).
+ * ponytail: no microphone, no AudioMacro registers or rate; upgrade with
+ * a host audio source if sound in the file matters.
+ */
+#define PENTAX_AUD_BPS 192000
+static QEMUTimer *pentax_aud_t[8];
+
+static uint8_t *pentax_aud_ch(int n)
+{
+    return pentax_w2c + 0x20010 + 0x10 * n;
+}
+
+static uint32_t pentax_aud_len(uint8_t *c)
+{
+    uint32_t a = ldl_le_p(c);
+
+    return ((a >> 16 & 0xF) + 1) * ((a & 0xFFFF) + 1) *
+           (1u << (ldl_le_p(c + 4) >> 28 & 3));
+}
+
+static void pentax_aud_end(void *opaque)
+{
+    int n = (intptr_t)opaque;
+    uint8_t *c = pentax_aud_ch(n);
+    uint32_t a = ldl_le_p(c), b = ldl_le_p(c + 4), len = pentax_aud_len(c);
+
+    if (!(a & 0x80000000)) {
+        return;                                 /* stopped meanwhile */
+    }
+    if (!((a >> 24) & 1)) {                     /* record: silence */
+        g_autofree uint8_t *z = g_malloc0(len);
+
+        PENTAX_WR(ldl_le_p(c + 0xC), z, len);
+    }
+    if (!(b & (1u << 27))) {
+        stl_le_p(c + 8, ldl_le_p(c + 8) + len);
+    }
+    if (!(b & (1u << 26))) {
+        stl_le_p(c + 0xC, ldl_le_p(c + 0xC) + len);
+    }
+    stl_le_p(c, a & 0x7FFFFFFF);
+    stl_le_p(c + 4, (b & ~0x70000u) | 0x50000);
+    qemu_set_irq(pentax_irq(0x8F + n), !!(b & 0x80000));
+}
+
+static void pentax_aud_wr(hwaddr pa, uint64_t val)
+{
+    int n = (pa - 0x2C020010) >> 4;
+    uint8_t *c = pentax_aud_ch(n);
+    uint32_t is = ldl_le_p(c) >> 24 & 0x1F;
+
+    if (is < 0x10 || is > 0x15) {
+        return;                                 /* not an audio channel */
+    }
+    if (!pentax_aud_t[n]) {
+        pentax_aud_t[n] = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_aud_end,
+                                       (void *)(intptr_t)n);
+    }
+    if (!(pa & 0xF) && (val & 0x80000000)) {
+        timer_mod(pentax_aud_t[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  muldiv64(pentax_aud_len(c), NANOSECONDS_PER_SECOND,
+                           PENTAX_AUD_BPS));
+    } else if ((pa & 0xF) == 4) {
+        qemu_set_irq(pentax_irq(0x8F + n), ldl_le_p(c + 4) >> 16 & 7);
+    }
+}
+
 /* Register-file window hooks (machine.c); true: the read is answered. */
 bool pentax_soc_rd(hwaddr pa, uint32_t *val)
 {
@@ -559,6 +642,9 @@ void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
          1)) {
         pentax_tmr_write(w->mem + addr - (pa - 0x2C011000), (pa >> 4) & 0xF,
                          val);
+    }
+    if (pa >= 0x2C020010 && pa < 0x2C020090 && (pa & 0xF) <= 4) {
+        pentax_aud_wr(pa, val);
     }
 }
 
