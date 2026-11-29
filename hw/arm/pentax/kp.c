@@ -24,8 +24,8 @@
  * LV screen mode 3 about 3 s later; release: mode 1 and LV stops,
  * FUN_4049e924 -> FUN_406cd348), so a momentary press entered and left
  * LV. Inferred: the firmware treats it as a level; ponytail: no "held"
- * state for L. sw_movie (row 2 bit 6) is not mapped (not tried since the
- * LV fixes).
+ * state for L. V = sw_movie (row 2 bit 6), the same kind of toggle: set,
+ * the GUI enters movie live view (modes 2, 3); again, back to stills.
  * Row 1 bit 5 is sw_afmode, the AF/MF lever: J toggles it (set: the status
  * screen shows MF, with af=1 a half-press drives no AF). Reg 1 bits 0/1
  * (ids 0x15/0x19) reach the bitmap but not the GUI's translator table
@@ -45,6 +45,7 @@ static const PentaxKey kp_keys[] = {
     { Q_KEY_CODE_X,           PK_ROW2, 0x10 },  /* sw_flpop */
     { Q_KEY_CODE_L,           PK_ROW2, 0x20, true },    /* sw_live */
     { Q_KEY_CODE_J,           PK_ROW1, 0x20, true },    /* AF/MF lever */
+    { Q_KEY_CODE_V,           PK_ROW2, 0x40, true },    /* sw_movie */
 };
 
 /*

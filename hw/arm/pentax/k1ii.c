@@ -12,8 +12,10 @@
  * bit 2 sw_afmode, the AF/MF lever (switch id 8, location table: bitmap
  * byte 1 bit 2; idle 0 = AF, rows idle {FF, FB, FF, FF}; J toggles it, set:
  * the status screen shows MF and, with af=1, a half-press drives no AF;
- * A's debug command FUN_400c0208 "emulate AFMode switch" sets id 8); row 2 bit 4
- * erase; reg 1 bit 2 ISO.
+ * A's debug command FUN_400c0208 "emulate AFMode switch" sets id 8);
+ * row 1 bit 1 the still/movie lever (id 0xC = bitmap byte 1 bit 7, set by
+ * A's "emulate Movie switch" FUN_400c0290; V toggles it, set: movie live
+ * view); row 2 bit 4 erase; reg 1 bit 2 ISO.
  * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8).
  * ponytail: which code is which dial position is unknown (FUN_4041ac54 maps
  * them); keys 1-9 give codes 1,2,3,5..10, 0 the boot code 0xF.
@@ -30,6 +32,7 @@ static const PentaxKey k1ii_keys[] = {
     { Q_KEY_CODE_DELETE,      PK_ROW2, 0x10 },
     { Q_KEY_CODE_O,           PK_REG1, 0x04 },  /* ISO */
     { Q_KEY_CODE_J,           PK_ROW1, 0x04, true },    /* AF/MF lever */
+    { Q_KEY_CODE_V,           PK_ROW1, 0x02, true },    /* still/movie */
 };
 
 static const uint8_t k1ii_md[10] = { 0xF, 1, 2, 3, 5, 6, 7, 8, 9, 10 };
