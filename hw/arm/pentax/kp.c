@@ -26,8 +26,10 @@
  * LV. Inferred: the firmware treats it as a level; ponytail: no "held"
  * state for L. sw_movie (row 2 bit 6) is not mapped (not tried since the
  * LV fixes).
- * Row 1 bit 5 (sw_afmode) and reg 1 bits 0/1 (ids 0x15/0x19) reach the
- * bitmap but not the GUI's translator table 0x40D976C4, not mapped.
+ * Row 1 bit 5 is sw_afmode, the AF/MF lever: J toggles it (set: the status
+ * screen shows MF, with af=1 a half-press drives no AF). Reg 1 bits 0/1
+ * (ids 0x15/0x19) reach the bitmap but not the GUI's translator table
+ * 0x40D976C4, not mapped.
  */
 static const PentaxKey kp_keys[] = {
     { Q_KEY_CODE_I,           PK_ROW0, 0x02 },  /* INFO */
@@ -42,6 +44,7 @@ static const PentaxKey kp_keys[] = {
     { Q_KEY_CODE_F,           PK_ROW1, 0x10 },  /* sw_afmdsel */
     { Q_KEY_CODE_X,           PK_ROW2, 0x10 },  /* sw_flpop */
     { Q_KEY_CODE_L,           PK_ROW2, 0x20, true },    /* sw_live */
+    { Q_KEY_CODE_J,           PK_ROW1, 0x20, true },    /* AF/MF lever */
 };
 
 /*

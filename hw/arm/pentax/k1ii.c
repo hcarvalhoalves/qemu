@@ -9,7 +9,10 @@
 /*
  * Keys (A's key scan FUN_400be97c, location table 0x40A51D44): row 0 bit 0
  * OK (common), 1-4 left/right/up/down, 5 INFO, 6 MENU; row 1 bit 0 LV,
- * bit 2 afmode (active-high: rows idle {FF, FB, FF, FF}); row 2 bit 4
+ * bit 2 sw_afmode, the AF/MF lever (switch id 8, location table: bitmap
+ * byte 1 bit 2; idle 0 = AF, rows idle {FF, FB, FF, FF}; J toggles it, set:
+ * the status screen shows MF and, with af=1, a half-press drives no AF;
+ * A's debug command FUN_400c0208 "emulate AFMode switch" sets id 8); row 2 bit 4
  * erase; reg 1 bit 2 ISO.
  * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8).
  * ponytail: which code is which dial position is unknown (FUN_4041ac54 maps
@@ -26,6 +29,7 @@ static const PentaxKey k1ii_keys[] = {
     { Q_KEY_CODE_BACKSPACE,   PK_ROW2, 0x10 },  /* erase */
     { Q_KEY_CODE_DELETE,      PK_ROW2, 0x10 },
     { Q_KEY_CODE_O,           PK_REG1, 0x04 },  /* ISO */
+    { Q_KEY_CODE_J,           PK_ROW1, 0x04, true },    /* AF/MF lever */
 };
 
 static const uint8_t k1ii_md[10] = { 0xF, 1, 2, 3, 5, 6, 7, 8, 9, 10 };
