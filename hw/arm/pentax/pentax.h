@@ -143,6 +143,7 @@ typedef struct {
 #define PENTAX_WR(a, b, n) \
     address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n)
 
+extern uint8_t *pentax_w2c;         /* 0x2C000000 window (SoC peripherals) */
 extern uint8_t *pentax_w20;         /* 0x20000000 window (imaging, display) */
 extern uint8_t *pentax_d0;          /* 0xD0000000 window (GPIO, power) */
 #define PENTAX_W20(a) ((uint32_t)ldl_le_p(pentax_w20 + ((a) - 0x20000000)))
@@ -176,6 +177,13 @@ extern uint8_t pentax_af;
 bool pentax_m100_selected(void);
 uint8_t pentax_m100_xfer(uint8_t out);
 uint8_t pentax_lens_xfer(uint8_t out);
+
+/* af.c: the M100 line-sensor readout, AF motor */
+bool pentax_af_sync(hwaddr pa);
+void pentax_af_motor(void);
+void pentax_tmr_pulse(int ch, unsigned n);
+extern uint32_t pentax_af_focus;
+void pentax_af_wr(hwaddr pa);
 #define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
 #define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
 void pentax_exiu_pulse(int ch);

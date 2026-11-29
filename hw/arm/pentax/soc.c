@@ -34,10 +34,42 @@ static uint32_t pentax_tmr_count(void)
  * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2,
  * always read set) and INTE, then writes UF = 0, which drops the line
  * here. ponytail: prescaler ignored ((reload + 1) ticks of PENTAX_TMR_HZ).
- * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware).
+ * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2, the AF
+ * motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
+ * AfMotor OnInterrupt FUN_40051634; af.c).
+ * Event-count mode (ctrl bits 11-10 = 3; A's AF motor writes 0xC8F, then
+ * reload 0xFFFF): the channel counts the TIN pin's edges down from the
+ * reload value and reads give that count (INF: FM3-style reload timer CSL).
  */
 static QEMUTimer *pentax_tmr_t[10];
 static uint8_t *pentax_tmr_mem;           /* io-2c window at 0x2C011000 */
+static uint32_t pentax_tmr_ev[10];        /* event-count mode counts */
+
+static bool pentax_tmr_evmode(int ch)
+{
+    return pentax_af && pentax_tmr_mem &&
+           (ldl_le_p(pentax_tmr_mem + ch * 16) >> 10 & 3) == 3;
+}
+
+/* n edges on channel ch's TIN pin */
+void pentax_tmr_pulse(int ch, unsigned n)
+{
+    uint32_t c;
+
+    if (!pentax_tmr_evmode(ch)) {
+        return;
+    }
+    c = ldl_le_p(pentax_tmr_mem + ch * 16);
+    for (; n && (c & 2); n--) {
+        if (pentax_tmr_ev[ch]-- == 0) {
+            pentax_tmr_ev[ch] = ldl_le_p(pentax_tmr_mem + ch * 16 + 8) &
+                                0xFFFF;
+            if (c & 8) {
+                qemu_set_irq(pentax_irq(0x80 + ch), 1);
+            }
+        }
+    }
+}
 
 static void pentax_tmr_arm(int ch)
 {
@@ -70,8 +102,11 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
     if (!(c & 4) || !(c & 8)) {
         qemu_set_irq(pentax_irq(0x80 + ch), 0);
     }
-    if (!(c & 2)) {
+    if (!(c & 2) || pentax_tmr_evmode(ch)) {
         timer_del(pentax_tmr_t[ch]);
+        if ((c & 3) == 3) {
+            pentax_tmr_ev[ch] = ldl_le_p(mem + ch * 16 + 8) & 0xFFFF;
+        }
     } else if (c & 1) {
         stl_le_p(mem + ch * 16, c & ~1u);   /* TRG reads 0 (inferred) */
         pentax_tmr_arm(ch);
@@ -494,7 +529,13 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
             return true;
         }
         if ((pa & 0xf) == 4) {
-            *val = pentax_tmr_count();
+            int ch = (pa >> 4) & 0xF;
+
+            if (pentax_tmr_evmode(ch)) {
+                pentax_af_motor();
+            }
+            *val = pentax_tmr_evmode(ch) ? pentax_tmr_ev[ch]
+                                         : pentax_tmr_count();
             return true;
         }
     }
@@ -504,7 +545,7 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
 void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
 {
     if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF) &&
-        ((pentax_body->tmr_irqs | (pentax_af ? 2 : 0)) >> ((pa >> 4) & 0xF) &
+        ((pentax_body->tmr_irqs | (pentax_af ? 0x26 : 0)) >> ((pa >> 4) & 0xF) &
          1)) {
         pentax_tmr_write(w->mem + addr - (pa - 0x2C011000), (pa >> 4) & 0xF,
                          val);

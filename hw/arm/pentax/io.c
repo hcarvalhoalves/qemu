@@ -329,10 +329,8 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  *    stops (F1.4) by exiftool's decoding (INF).
  *  - A's 1 ms AF tick: timer ch1, GIC 0x81 (pentax_tmr_*, soc.c), started
  *    after "M100 Communication OK"; without it the AF engine never runs.
- * ponytail: the M100 is a register file (reads return 0) and the line-sensor
- * readout behind it (PWM pixel clock, UDC1 0x2C014020 pixel count, ADC
- * units 0x2C010000/0x2C010400, HDMAC1 ch5/ch6) is not modelled, so every
- * AF cycle ends in OB_COUNT_WAIT_ERROR / AF_SP_ERROR; no lens focus motor.
+ *  - The line-sensor readout and the body AF motor are in af.c.
+ * ponytail: the M100 is a register file (reads return 0).
  */
 uint8_t pentax_af;
 static uint8_t pentax_m100_reg[256], pentax_m100_cmd;

@@ -1,0 +1,307 @@
+/*
+ * PENTAX PRIME IV board: the M100 AF sensor's line-sensor readout and the
+ * body AF motor (af=on; the M100 link and the lens ROM are in io.c, AF
+ * hardware).
+ *
+ * FACT (K-1 II 2.51 image A, AfDriver / AfSensorReadout / AfMotor
+ * decompile, MMIO traces of a half-press):
+ *  - UDC1 (0x2C014020) counts the M100 pixel clock and UDC3 (0x2C014060) the
+ *    AF motor's two-phase pulses (CCR 0x8800). Registers: count +0,
+ *    reload/compare +4, CSR +0xC (bit 7 start FUN_4001d768, bit 6 compare
+ *    interrupt enable FUN_4001d430, bit 4 compare flag cleared by writing 0
+ *    FUN_4001d2e0, bits 1-0 count direction FUN_4001d784: AfMotor wants 2
+ *    while it expects the count to rise, 1 while it falls), CCR +0x14
+ *    (bits 11-10 mode, FUN_4001d6a0). Before a readout A writes reload 0,
+ *    CCR 0x8540 (bit 6 set) and then reload 0x16C8 (FUN_40040d8c).
+ *  - Each pixel clock the ADC units convert one pixel of the sensor's two
+ *    lines: unit 1 (data 0x2C010410) line 0, 5832 pixels; unit 0 (data
+ *    0x2C010010) line 1, 3024 pixels. HDMAC1 ch5 / ch6 (0x2C030060 /
+ *    0x2C030070: CONFA EB bit 31, IS bits 28-24 = 0x1D / 0x1C, TC bits
+ *    15-0 = count - 1; CONFB 0x26000000; SRC +8, DST +0xC) move them,
+ *    hardware-requested, as halfwords to 0x0100A000 / 0x0100CD90.
+ *  - A waits on the count (0x3F0 pixels within 11 ms, FUN_40083c30) and,
+ *    zone by zone, re-arms the compare (GIC 0x5D, InterruptUdcSpCompare
+ *    FUN_400838d8) and the DMA destination and count for the next zone.
+ *    The count must stop at 0x16C8 (AF_ADCLK_OVER_COUNT, FUN_4008a55c).
+ * INF (FM3-style UDC and DMAC, consistent with every access traced): CCR
+ * bit 6 (CTUT) loads the count from reload, bit 3 (UDCC) clears it, both
+ * read 0; mode 2 counts both edges of one phase (x2); CONFB SS bits 18-16
+ * = 5 at the end of a transfer; the M100 gives one ADCLK pulse per pixel
+ * of a line and stops.
+ * ponytail: one pixel per AF_PX_NS while UDC1 runs, whatever the PWM pixel
+ * clock (0x2C012C20) is programmed to; pixels are made lazily on each
+ * access to UDC1 / ch5 / ch6 and at the compare. UDC3 raises no interrupt.
+ */
+#include "qemu/osdep.h"
+#include <math.h>
+#include "qemu/timer.h"
+#include "qemu/log.h"
+#include "exec/cpu-common.h"
+#include "system/address-spaces.h"
+#include "pentax.h"
+
+#define AF_DMA   0x2C030060             /* ch5; ch6 at +0x10 */
+#define AF_PX_NS 1000                   /* INF: about 6 ms per line */
+#define AF_LINE_PX 5832                 /* the M100's ADCLK pulses per line */
+#define R(a)     ldl_le_p(pentax_w2c + ((a) - 0x2C000000))
+#define W(a, v)  stl_le_p(pentax_w2c + ((a) - 0x2C000000), (v))
+
+typedef struct {
+    hwaddr base;
+    uint32_t cnt;
+    bool cmpf;
+} AfUdc;
+
+static AfUdc af_udc[2] = { { 0x2C014020 }, { 0x2C014060 } };
+static QEMUTimer *af_tm;
+static int64_t af_t0;                   /* virtual ns of pixel count 0 */
+
+/* n counts (signed) on u while it runs; flags and registers follow */
+static void af_udc_count(AfUdc *u, int n)
+{
+    uint32_t rcr = R(u->base + 4) & 0xFFFF, csr = R(u->base + 0xC);
+    uint32_t c = u->cnt;
+
+    if (!(csr & 0x80) || !n) {
+        return;
+    }
+    u->cnt = (c + n) & 0xFFFF;
+    if (n > 0 ? ((rcr - c - 1) & 0xFFFF) < (uint32_t)n
+              : ((c - rcr - 1) & 0xFFFF) < (uint32_t)-n) {
+        u->cmpf = true;
+    }
+    W(u->base, u->cnt);
+    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 2 : 1));
+}
+
+static void af_udc_wr(AfUdc *u, hwaddr pa)
+{
+    uint32_t v = R(pa);
+
+    if (pa == u->base + 0x14 && (v & 0x48)) {
+        u->cnt = v & 0x40 ? R(u->base + 4) & 0xFFFF : 0;
+        W(pa, v & ~0x48u);
+        W(u->base, u->cnt);
+    } else if (pa == u->base) {
+        u->cnt = v & 0xFFFF;
+    } else if (pa == u->base + 0xC) {
+        u->cmpf &= !!(v & 0x10);
+        W(pa, (v & ~0x10u) | (u->cmpf ? 0x10 : 0));
+    }
+}
+
+/*
+ * The AF motor and the lens focus position, in AF pulses from the infinity
+ * end (af_pos); the subject is sharp at pentax_af_focus (scene-focus=).
+ * FACT (A's AfMotor / AfDriver): an H-bridge on PWM ch1 / ch2 (0x2C012010 /
+ * 0x2C012020: cycle +4, duty +8, control +0xC). FUN_40019550 sets control
+ * bits 9 and 0: 0x200 and 0x201 hold the output, 0x001 lets the PWM
+ * through; bit 15 runs it (FUN_40019250). A drives with one channel held at
+ * 0x201 and the other PWM'd (FUN_400400e8 / FUN_40040198, duty 0-99 %) or
+ * held at 0x200 (FUN_4004001c / FUN_40040048, full), and brakes with both
+ * equal (FUN_40040280 / FUN_4004025c). The pulses count down reload timer
+ * ch2 in event-count mode (ctrl 0xC8F, reload 0xFFFF, AfDriver +0x6c;
+ * soc.c) and UDC3, which AfMotor reads every 1 ms tick.
+ * INF: 0x201 is the idle level, so a channel drives by the fraction of time
+ * it is not at it; ch1 driving counts UDC3 up.
+ * ponytail: no inertia or load; constant speed per drive fraction
+ * (AF_MOTOR_PPS, the calibration knob), hard stops at 0 and AF_TRAVEL.
+ */
+#define AF_MOTOR_PPS 4000.0             /* pulses/s at full drive */
+#define AF_TRAVEL    1200               /* pulses, infinity to closest */
+uint32_t pentax_af_focus = 400;
+static double af_pos = AF_TRAVEL / 2;
+static int64_t af_mt;
+static double af_lastv;
+
+static void af_irq(void);
+
+static double af_drive(hwaddr pwm)
+{
+    uint32_t c = R(pwm + 0xC);
+
+    if (c & 0x200) {
+        return c & 1 ? 0 : 1;
+    }
+    if (!(c & 0x8000)) {
+        return 0;
+    }
+    return MIN(1.0, ((R(pwm + 8) & 0xFFFF) + 1.0) /
+                    ((R(pwm + 4) & 0xFFFF) + 1.0));
+}
+
+/* Advance the lens to now; its pulses go to timer ch2 and UDC3 */
+void pentax_af_motor(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    double v = (af_drive(0x2C012010) - af_drive(0x2C012020)) * AF_MOTOR_PPS;
+    double p = af_pos + v * (now - af_mt) / NANOSECONDS_PER_SECOND;
+    int n;
+
+    p = MAX(0.0, MIN((double)AF_TRAVEL, p));
+    if (v != af_lastv) {
+        qemu_log_mask(LOG_UNIMP, "pentax-af: %.3f s lens %.1f drive %.0f/s\n",
+                      now / 1e9, af_pos, v);
+        af_lastv = v;
+    }
+    n = floor(p) - floor(af_pos);
+    if (af_mt && n) {
+        pentax_tmr_pulse(2, abs(n));
+        af_udc_count(&af_udc[1], 2 * n);
+        af_irq();
+    }
+    af_pos = p;
+    af_mt = now;
+}
+
+/*
+ * The line sensor's picture. FACT: AfSensorReadout's zone tables (0x400FDE12:
+ * 13 segments of 12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12 blocks of
+ * 18 pixels on line 0; 0x400FDE1F: an AF zone's two images are segments
+ * 3 / 7, 4 / 8, 5 / 9 or 1 / 11, its "side" 0 and 1).
+ * ponytail: every image pair sees the same texture, side 0 shifted by
+ * +d/2 and side 1 by -d/2 pixels, d = AF_PD_K x (lens - subject); line 1
+ * is split in halves the same way; gaps read black.
+ */
+#define AF_PD_K 0.05                    /* pixels of phase per AF pulse */
+
+static uint16_t af_pixel(int l, uint32_t p)
+{
+    static const uint8_t seg[13] = {
+        12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12,
+    };
+    double d = AF_PD_K * (af_pos - (int)MIN(pentax_af_focus, AF_TRAVEL)), x;
+    uint32_t b = p / 18, o = 0;
+    int s = 0, side;
+
+    if (l) {
+        side = b >= 84;
+        x = p - side * 84 * 18;
+    } else {
+        while (s < 12 && b >= o + seg[s]) {
+            o += seg[s++];
+        }
+        if (!(s & 1) || s == 6) {
+            return 0x40;
+        }
+        side = s > 6;
+        x = p - o * 18;
+    }
+    x += side ? -d / 2 : d / 2;
+    return 0x200 + 120 * sin(x * 0.134) + 80 * sin(x * 0.371 + 1) +
+           50 * sin(x * 0.0217 + 2);
+}
+
+/* UDC1 / UDC3 compare: GIC 0x5D / 0x5F (AfMotor OnInterrupt 0x5F) */
+static void af_irq(void)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        AfUdc *u = &af_udc[i];
+
+        qemu_set_irq(pentax_irq(0x5D + 2 * i),
+                     u->cmpf && (R(u->base + 0xC) & 0x40));
+    }
+}
+
+/* Clock pixels until the count is n. */
+static void af_clock(uint32_t n)
+{
+    AfUdc *u = &af_udc[0];
+    int ch;
+
+    while (u->cnt < n) {
+        for (ch = 0; ch < 2; ch++) {
+            hwaddr c = AF_DMA + 0x10 * ch;
+            uint32_t a = R(c), d = R(c + 0xC);
+            uint16_t v;
+
+            if (!(a & 0x80000000) || ((a >> 24) & 0x1F) != 0x1D - ch) {
+                continue;
+            }
+            v = cpu_to_le16(af_pixel(ch, u->cnt));
+            PENTAX_WR(d, &v, 2);
+            W(c + 0xC, d + 2);
+            if (a & 0xFFFF) {
+                W(c, a - 1);
+            } else {
+                W(c, a & 0x7FFFFFFF);
+                W(c + 4, (R(c + 4) & ~0x70000u) | 0x50000);
+            }
+        }
+        af_udc_count(u, 1);
+    }
+}
+
+static bool af_running(void)
+{
+    return R(af_udc[0].base + 0xC) & 0x80;
+}
+
+static void af_arm(void)
+{
+    uint32_t rcr = R(af_udc[0].base + 4) & 0xFFFF;
+
+    if (af_running() && rcr > af_udc[0].cnt && rcr <= AF_LINE_PX) {
+        timer_mod(af_tm, af_t0 + (int64_t)rcr * AF_PX_NS);
+    } else {
+        timer_del(af_tm);
+    }
+}
+
+static int af_which(hwaddr pa)
+{
+    int i;
+
+    for (i = 0; pentax_af && i < 2; i++) {
+        if (pa >= af_udc[i].base && pa < af_udc[i].base + 0x18) {
+            return i;
+        }
+    }
+    return pentax_af && pa >= AF_DMA && pa < AF_DMA + 0x20 ? 0 : -1;
+}
+
+/* Catch up before an access to the AF counters or DMA; true if one. */
+bool pentax_af_sync(hwaddr pa)
+{
+    int i = af_which(pa);
+
+    if (i < 0) {
+        return false;
+    }
+    if (i) {
+        pentax_af_motor();
+    } else if (af_running()) {
+        int64_t n = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - af_t0) /
+                    AF_PX_NS;
+
+        af_clock(MIN(n, AF_LINE_PX));
+    }
+    return true;
+}
+
+static void af_fire(void *opaque)
+{
+    pentax_af_sync(af_udc[0].base);
+    af_irq();
+}
+
+void pentax_af_wr(hwaddr pa)
+{
+    int i = af_which(pa);
+
+    if (i < 0) {
+        return;
+    }
+    if (!af_tm) {
+        af_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_fire, NULL);
+    }
+    af_udc_wr(&af_udc[i], pa & ~3ULL);
+    if (!i) {
+        af_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                (int64_t)af_udc[0].cnt * AF_PX_NS;
+        af_arm();
+    }
+    af_irq();
+}

@@ -26,7 +26,7 @@
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
  *        [,honor-force=0|1][,sensor-image=JPEG][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
- *        [,af=0|1]
+ *        [,af=0|1][,scene-focus=PULSES]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
  *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
  *   image B entry, in Secure SVC, MMU off). mmio-log records every write
@@ -62,7 +62,7 @@ const PentaxBody *pentax_body;          /* the machine's body */
 static DeviceState *pentax_gic;
 static FILE *pentax_mmio_log;
 static char *pentax_mmio_log_path;
-uint8_t *pentax_w20, *pentax_d0;
+uint8_t *pentax_w20, *pentax_w2c, *pentax_d0;
 
 qemu_irq pentax_irq(int gic_id)
 {
@@ -121,6 +121,9 @@ static uint64_t pentax_win_read(void *opaque, hwaddr addr, unsigned size)
     uint32_t val = ldn_le_p(w->mem + addr, size);
     int i;
 
+    if (pentax_af_sync(pa)) {
+        val = ldn_le_p(w->mem + addr, size);
+    }
     if (pentax_soc_rd(pa, &val)) {
         return val;
     }
@@ -156,7 +159,9 @@ static void pentax_win_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t p0b = pentax_d0 ? PENTAX_GPIO(0xD000202C) : 0;
     uint32_t cs0 = pentax_d0 ? PENTAX_GPIO(0xD0002038) : 0;
 
+    pentax_af_sync(pa);
     stn_le_p(w->mem + addr, size, val);
+    pentax_af_wr(pa);
     pentax_display_wr(w, addr, pa, val);
     pentax_sensor_wr(w, addr, pa, val);
     pentax_codec_wr(w, addr, pa, val);
@@ -241,6 +246,9 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
         }
         if (w->base == 0x20000000) {
             pentax_w20 = w->mem;
+        }
+        if (w->base == 0x2C000000) {
+            pentax_w2c = w->mem;
         }
         if (w->base == 0xD0000000) {
             pentax_d0 = w->mem;
@@ -479,9 +487,15 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_uint8_ptr(oc, "af", &pentax_af,
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "af",
-        "1 = AF hardware: the M100 AF sensor link, A's 1 ms AF tick and an "
-        "F 50mm F1.4 AF lens (work in progress: no line-sensor readout); "
+        "1 = AF hardware: the M100 AF sensor and its line-sensor readout, "
+        "A's 1 ms AF tick, the body AF motor and an F 50mm F1.4 AF lens "
+        "(work in progress: the firmware does not focus yet); "
         "0 (default) = no AF sensor and an A lens, MF only");
+    object_class_property_add_uint32_ptr(oc, "scene-focus", &pentax_af_focus,
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "scene-focus",
+        "with af=1, the lens position at which the subject is sharp, in AF "
+        "motor pulses from the infinity end (0-1200, default 400)");
     object_class_property_add_uint8_ptr(oc, "scene-exposure",
                                         &pentax_scene_exp,
                                         OBJ_PROP_FLAG_READWRITE);
