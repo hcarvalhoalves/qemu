@@ -101,16 +101,22 @@ static void af_udc_wr(AfUdc *u, hwaddr pa)
  * held at 0x200 (FUN_4004001c / FUN_40040048, full), and brakes with both
  * equal (FUN_40040280 / FUN_4004025c). The pulses count down reload timer
  * ch2 in event-count mode (ctrl 0xC8F, reload 0xFFFF, AfDriver +0x6c;
- * soc.c) and UDC3, which AfMotor reads every 1 ms tick.
+ * soc.c) and UDC3, which AfMotor reads on its control tick (timer ch5,
+ * GIC 0x85). AfMotor takes up gear backlash before it stops: a drive of
+ * 0x17 pulses back after each move (AfBacklashDriveSequence FUN_4005258c).
  * INF: 0x201 is the idle level, so a channel drives by the fraction of time
- * it is not at it; ch1 driving counts UDC3 up.
+ * it is not at it; ch1 driving counts UDC3 up and moves the lens towards
+ * the closest-focus end; the encoder is on the motor, so the lens follows
+ * it through AF_BACKLASH pulses of dead band.
  * ponytail: no inertia or load; constant speed per drive fraction
- * (AF_MOTOR_PPS, the calibration knob), hard stops at 0 and AF_TRAVEL.
+ * (AF_MOTOR_PPS), hard stops at 0 and AF_TRAVEL. The calibration knobs are
+ * AF_MOTOR_PPS, AF_TRAVEL, AF_BACKLASH and AF_PD_K (below).
  */
 #define AF_MOTOR_PPS 4000.0             /* pulses/s at full drive */
 #define AF_TRAVEL    1200               /* pulses, infinity to closest */
+#define AF_BACKLASH  23                 /* pulses of gear dead band */
 uint32_t pentax_af_focus = 400;
-static double af_pos = AF_TRAVEL / 2;
+static double af_pos = AF_TRAVEL / 2, af_motor = AF_TRAVEL / 2;
 static int64_t af_mt;
 static double af_lastv;
 
@@ -135,22 +141,24 @@ void pentax_af_motor(void)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     double v = (af_drive(0x2C012010) - af_drive(0x2C012020)) * AF_MOTOR_PPS;
-    double p = af_pos + v * (now - af_mt) / NANOSECONDS_PER_SECOND;
+    double m = af_motor + v * (now - af_mt) / NANOSECONDS_PER_SECOND;
     int n;
 
-    p = MAX(0.0, MIN((double)AF_TRAVEL, p));
+    /* the lens follows the motor through the gear's dead band */
+    af_pos = MAX(0.0, MIN((double)AF_TRAVEL, MAX(m - AF_BACKLASH, MIN(af_pos, m))));
+    m = MAX(af_pos, MIN(af_pos + AF_BACKLASH, m));       /* stalls at the stops */
     if (v != af_lastv) {
         qemu_log_mask(LOG_UNIMP, "pentax-af: %.3f s lens %.1f drive %.0f/s\n",
                       now / 1e9, af_pos, v);
         af_lastv = v;
     }
-    n = floor(p) - floor(af_pos);
+    n = floor(m) - floor(af_motor);
     if (af_mt && n) {
         pentax_tmr_pulse(2, abs(n));
         af_udc_count(&af_udc[1], 2 * n);
         af_irq();
     }
-    af_pos = p;
+    af_motor = m;
     af_mt = now;
 }
 
@@ -161,9 +169,25 @@ void pentax_af_motor(void)
  * 3 / 7, 4 / 8, 5 / 9 or 1 / 11, its "side" 0 and 1).
  * ponytail: every image pair sees the same texture, side 0 shifted by
  * +d/2 and side 1 by -d/2 pixels, d = AF_PD_K x (lens - subject); line 1
- * is split in halves the same way; gaps read black.
+ * is split in halves the same way; gaps read black. The texture is value
+ * noise: a periodic one (sums of sines) gave per-area defocus values of
+ * both signs. With this one, A's per-area defocus (SetBackupDefocusData,
+ * FUN_40034c1c) has one sign for nearly all areas and scales with d;
+ * the sign of d was chosen so that a far subject drives the lens towards
+ * it (Spot area).
  */
 #define AF_PD_K 0.05                    /* pixels of phase per AF pulse */
+
+/* Aperiodic texture (value noise, a knot every 6 pixels), +-250 */
+static double af_texture(double x)
+{
+    int64_t k = floor(x / 6);
+    double t = x / 6 - k, a, b;
+
+    a = (((uint32_t)k * 2654435761u) >> 16 & 0x1FF) - 256;
+    b = (((uint32_t)(k + 1) * 2654435761u) >> 16 & 0x1FF) - 256;
+    return a + (b - a) * t * t * (3 - 2 * t);
+}
 
 static uint16_t af_pixel(int l, uint32_t p)
 {
@@ -188,8 +212,7 @@ static uint16_t af_pixel(int l, uint32_t p)
         x = p - o * 18;
     }
     x += side ? -d / 2 : d / 2;
-    return 0x200 + 120 * sin(x * 0.134) + 80 * sin(x * 0.371 + 1) +
-           50 * sin(x * 0.0217 + 2);
+    return 0x200 + af_texture(x);
 }
 
 /* UDC1 / UDC3 compare: GIC 0x5D / 0x5F (AfMotor OnInterrupt 0x5F) */
