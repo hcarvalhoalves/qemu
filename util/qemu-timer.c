@@ -324,6 +324,56 @@ int qemu_timeout_ns_to_ms(int64_t ns)
 /* qemu implementation of g_poll which uses a nanosecond timeout but is
  * otherwise identical to g_poll
  */
+#if !defined(CONFIG_PPOLL) && defined(CONFIG_DARWIN)
+#include <sys/event.h>
+
+/*
+ * Block until one of @fds is ready or @timeout_ns passes.  Returns 0 on
+ * success (revents not filled in), -1 if kqueue can't watch the set, in
+ * which case the caller falls back to g_poll.  A fresh kqueue per call
+ * so no registration outlives it.
+ */
+static int qemu_poll_kqueue(GPollFD *fds, guint nfds, int64_t timeout_ns)
+{
+    g_autofree struct kevent *ev = g_new(struct kevent, 2 * nfds + 1);
+    int n = 0, kq, r, i;
+
+    for (i = 0; i < nfds; i++) {
+        if (fds[i].fd < 0) {
+            continue;
+        }
+        if (fds[i].events & ~(G_IO_IN | G_IO_OUT | G_IO_HUP | G_IO_ERR)) {
+            return -1;
+        }
+        if (fds[i].events & (G_IO_IN | G_IO_HUP | G_IO_ERR)) {
+            EV_SET(&ev[n++], fds[i].fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+        }
+        if (fds[i].events & G_IO_OUT) {
+            EV_SET(&ev[n++], fds[i].fd, EVFILT_WRITE, EV_ADD, 0, 0, NULL);
+        }
+    }
+    EV_SET(&ev[n++], 0, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
+           NOTE_NSECONDS | NOTE_CRITICAL, timeout_ns, NULL);
+
+    kq = kqueue();
+    if (kq < 0) {
+        return -1;
+    }
+    /* registration errors come back as EV_ERROR events, so give room */
+    r = kevent(kq, ev, n, ev, n, NULL);
+    close(kq);
+    if (r < 0) {
+        return errno == EINTR ? 0 : -1;    /* a signal: early wakeup */
+    }
+    for (i = 0; i < r; i++) {
+        if ((ev[i].flags & EV_ERROR) && ev[i].data) {
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
 #ifdef CONFIG_PPOLL
@@ -343,6 +393,24 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
     }
 #else
+#ifdef CONFIG_DARWIN
+    /*
+     * No ppoll on macOS, and g_poll's ms timeout both rounds up and gets
+     * timer-coalescing leeway (a 1 ms wait returns after ~1.5 ms), so
+     * periodic guest timers lose ticks.  Wait on the same fds with a
+     * kqueue whose timer is NOTE_CRITICAL (no leeway, ns resolution),
+     * then let g_poll fill in revents.
+     */
+    if (timeout > 0) {
+        int r = g_poll(fds, nfds, 0);
+        if (r) {
+            return r;
+        }
+        if (qemu_poll_kqueue(fds, nfds, timeout) == 0) {
+            return g_poll(fds, nfds, 0);
+        }
+    }
+#endif
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif
 }
