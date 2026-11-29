@@ -1118,11 +1118,25 @@ static void pentax_lv_window(void)
     }
 }
 
+/*
+ * The job's output window: slot 12's list words 7/8 = x1 << 16 | x0,
+ * y1 << 16 | y0 after the 0x110A0020 header (as the resize's slot 29,
+ * display.c). LV: the whole 720x480 Vram; movie: 684x384 at 18, 48, the
+ * 16:9 frame (FACT, KP list dumps).
+ */
 void pentax_lv_picture(void)
 {
-    uint32_t sz = PENTAX_IZA(0x260);
+    uint32_t sz = PENTAX_IZA(0x260), l = PENTAX_IZA(0x80C + 0x20 * 12), t[9];
+    uint32_t x0 = 0, y0 = 0;
     bool raw = pentax_geo;
 
+    if (l) {
+        PENTAX_RD(l, t, sizeof(t));
+        if (le32_to_cpu(t[6]) == 0x110A0020) {
+            x0 = le32_to_cpu(t[7]) & 0x1FFE;
+            y0 = le32_to_cpu(t[8]) & 0x1FFE;
+        }
+    }
     pentax_lv_window();
 
     if (raw) {
@@ -1130,7 +1144,9 @@ void pentax_lv_picture(void)
     } else {
         pentax_scene_lvk = pentax_scene_exp ? pentax_lv_k() : 1;
     }
-    pentax_put_scene(PENTAX_IZA(0x264), PENTAX_IZA(0x250), PENTAX_IZA(0x268),
+    pentax_put_scene(PENTAX_IZA(0x264) + y0 * PENTAX_IZA(0x250) + x0,
+                     PENTAX_IZA(0x250),
+                     PENTAX_IZA(0x268) + y0 / 2 * PENTAX_IZA(0x254) + x0,
                      PENTAX_IZA(0x254), sz & 0xFFFF, sz >> 16 & 0x3FFF, true,
                      raw ? pentax_lv_raw_row : pentax_scene_lv_row);
     if (raw) {

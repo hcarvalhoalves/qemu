@@ -357,6 +357,27 @@ static void pentax_iza_update(void)
                  (pentax_iza_int[1] & PENTAX_W20(0x20080010) & 0x1F1F7F));
 }
 
+/*
+ * Movie LV (FACT, KP and K-1 II mmio logs and list dumps): the IZA job
+ * runs without bit 15 (0x40005) but is the same AFFINE pass (slot 5) from
+ * a B2Y YW0 ring bank (0x20061240-0x2006124C; LV always reads bank 0, movie
+ * others, INF the bank B2Y last wrote) to the Vram, so it is the sensor's
+ * frame too. The B2Y window is the 16:9 band (K-1 II 2444 x 1374, KP
+ * 2000 x 1126), the output 684 x 384 (pentax_lv_picture).
+ */
+static bool pentax_iza_from_yw0(void)
+{
+    int i;
+
+    for (i = 0; PENTAX_IZA(0x80C + 0x20 * 5) && i < 4; i++) {
+        if (PENTAX_IZA(0x224) &&
+            PENTAX_IZA(0x224) == PENTAX_W20(0x20061240 + 4 * i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void pentax_iza_run(void)
 {
     uint32_t s0 = PENTAX_IZA(0x220), s1 = PENTAX_IZA(0x260), t[21], m[5];
@@ -505,7 +526,7 @@ void pentax_display_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         if (pa == 0x20080014 || pa == 0x20080018) {
             pentax_iza_int[pa == 0x20080018] &= ~val;
         } else if (pa == 0x20080004 && (val & 3) == 1) {
-            if (val & 0x8000) {
+            if (val & 0x8000 || pentax_iza_from_yw0()) {
                 pentax_lv_picture();        /* LV job: the sensor's frame */
             } else {
                 pentax_iza_run();
