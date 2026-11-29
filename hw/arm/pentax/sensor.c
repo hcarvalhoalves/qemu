@@ -261,10 +261,10 @@ void pentax_put_scene(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
  * all four CFA sites (the firmware writes them equal); the PPU's below-1x
  * gain (register 0x9A) and the sensor's latch delay (1-2 frames on the real
  * part, INF) are not modelled: a new value applies to the next picture.
- * Without sensor-raw nothing reads the register file.
+ * Without sensor-raw the host scene takes the same k (scene-exposure).
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
-static uint32_t pentax_mech[3];         /* the mechanism mock, see below */
+static uint32_t pentax_mech[4];         /* the mechanism mock, see below */
 
 /*
  * The raw's T (us) and F (x 100) as the firmware's 1/8-EV codes give them,
@@ -389,7 +389,8 @@ static double pentax_lv_k(void)
  *  +0 the still's shutter time in us, +4 its f-number x 100 (at each
  *    CaptureBayer entry);
  *  +8 the f-number x 100 the LV AE believes the lens is at (each LV AE
- *    run; the firmware has no other lens state the board could see).
+ *    run; the firmware has no other lens state the board could see);
+ *  +0xC the still's ISO (with +0; only the host scene uses it).
  * ponytail: a mailbox for the HLE, not a device; upgrade with the shutter's
  * timer and magnet outputs and a lens model.
  */
@@ -440,6 +441,89 @@ static const MemoryRegionOps pentax_mech_ops = {
  * ponytail: the whole frame lands at the start, the same frame every shot; a
  * per-shot list when a test needs it.
  */
+/*
+ * A still's k over the raw's (or the scene's) own exposure: 2^scene-ev x
+ * gain / (ISO_raw / 100) x t / T_raw x (F_raw / F)^2. nominal: the
+ * recipe's ISO / 100 for the gain (for the host scene, which stands for a
+ * developed picture: the readout gain misses the development's x2 at
+ * ISO 200).
+ */
+static double pentax_still_k(bool nominal)
+{
+    double g = nominal && pentax_mech[3] ? pentax_mech[3] / 100.0 :
+               pentax_cis_gain();
+    double e = pentax_ev_q12 / 4096.0 * g / (pentax_sraw_iso / 100);
+    uint32_t t_us, f_c;
+
+    pentax_sraw_ref(&t_us, &f_c);
+    if (pentax_mech[0]) {
+        e *= (double)pentax_mech[0] / t_us;
+    }
+    if (pentax_mech[1]) {
+        e *= pow((double)f_c / pentax_mech[1], 2);
+    }
+    return e;
+}
+
+/*
+ * Host scene exposure (scene-exposure, default 1): the sensor-image or the
+ * colour bars stand for a picture taken at sensor-raw-exposure, so they
+ * get the same k as a sensor-raw frame, applied to linear RGB (JFIF
+ * YCbCr -> RGB, gamma 2.2 undone, x k, clipped, and back): the LV picture
+ * and the AE/AWB statistics pentax_lv_k, a still pentax_still_k(true)
+ * latched at its readout start (PWCH0). 0 = the old picture, which
+ * ignores the exposure (statistics x 2^scene-ev only).
+ * ponytail: clipped highlights stay clipped (grey when darkened); a JPEG
+ * has no headroom above its white.
+ */
+uint8_t pentax_scene_exp = 1;
+static double pentax_scene_lvk = 1, pentax_scene_stk = 1;
+
+static void pentax_scene_scale(uint8_t *ycc, int w, double k)
+{
+    static double lk;
+    static uint8_t lut[256];
+    int x, i;
+
+    if (k == 1) {
+        return;
+    }
+    if (k != lk) {
+        for (i = 0; i < 256; i++) {
+            lut[i] = lrint(255 * pow(MIN(pow(i / 255.0, 2.2) * k, 1),
+                                     1 / 2.2));
+        }
+        lk = k;
+    }
+    for (x = 0; x < w; x++) {
+        uint8_t *p = ycc + 3 * x;
+        double cb = p[1] - 128, cr = p[2] - 128;
+        double c[3] = {p[0] + 1.402 * cr, p[0] - 0.344136 * cb - 0.714136 * cr,
+                       p[0] + 1.772 * cb};
+
+        for (i = 0; i < 3; i++) {
+            c[i] = lut[(int)lrint(MIN(MAX(c[i], 0), 255))];
+        }
+        p[0] = lrint(MIN(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2], 255));
+        p[1] = lrint(MIN(MAX(128 - 0.168736 * c[0] - 0.331264 * c[1] +
+                             0.5 * c[2], 0), 255));
+        p[2] = lrint(MIN(MAX(128 + 0.5 * c[0] - 0.418688 * c[1] -
+                             0.081312 * c[2], 0), 255));
+    }
+}
+
+static void pentax_scene_lv_row(int y, int w, int h, uint8_t *ycc)
+{
+    pentax_scene_row(y, w, h, ycc);
+    pentax_scene_scale(ycc, w, pentax_scene_lvk);
+}
+
+void pentax_scene_still_row(int y, int w, int h, uint8_t *ycc)
+{
+    pentax_scene_row(y, w, h, ycc);
+    pentax_scene_scale(ycc, w, pentax_scene_stk);
+}
+
 static void pentax_sraw_readout(int n)
 {
     uint32_t s = PENTAX_W20(0x20044904 + n * 0x100);
@@ -450,9 +534,7 @@ static void pentax_sraw_readout(int n)
     uint32_t p = PENTAX_W20(0x20044920 + n * 0x100);
     uint32_t k = w && w <= 0x8000 ? p / (w * 2) : 0;
     uint32_t ph = k ? PENTAX_W20(t + 0x50) % k : 0;
-    double e = pentax_ev_q12 / 4096.0 * pentax_cis_gain() /
-               (pentax_sraw_iso / 100);
-    uint32_t t_us, f_c;
+    double e = pentax_still_k(false);
     g_autofree uint16_t *lut = NULL, *row = NULL;
 
     if (s > 1 || !k || p % (w * 2) ||
@@ -460,13 +542,6 @@ static void pentax_sraw_readout(int n)
         qemu_log("pentax: sensor-raw: readout %ux%u pitch %u is not the "
                  "file's size, not copied\n", w, h, p);
         return;
-    }
-    pentax_sraw_ref(&t_us, &f_c);
-    if (pentax_mech[0]) {
-        e *= (double)pentax_mech[0] / t_us;
-    }
-    if (pentax_mech[1]) {
-        e *= pow((double)f_c / pentax_mech[1], 2);
     }
     if (e != 1) {
         lut = g_new(uint16_t, 0x4000);
@@ -772,7 +847,7 @@ static bool pentax_develop(void)
  * 14 -> 12 bit and black -16 as the still (file facts, the LV PRO
  * registers are not read), times the programmed exposure over the raw's
  * (pentax_lv_k), then WBGARR/WBGAGR and WBLV per site, G = (Gr + Gb) / 2.
- * Otherwise: the scene (which ignores the exposure).
+ * Otherwise: the scene, at the same k (scene-exposure, above).
  * ponytail: no sensor-direct B2Y, YW0 or IZA resize model, no 3H/5V
  * readout; develop into YW0 and resize in the
  * IZA if a test needs the real path.
@@ -941,10 +1016,12 @@ void pentax_lv_picture(void)
 
     if (raw) {
         cpu_disable_ticks();            /* host time is not guest time */
+    } else {
+        pentax_scene_lvk = pentax_scene_exp ? pentax_lv_k() : 1;
     }
     pentax_put_scene(PENTAX_IZA(0x264), PENTAX_IZA(0x250), PENTAX_IZA(0x268),
                      PENTAX_IZA(0x254), sz & 0xFFFF, sz >> 16 & 0x3FFF, true,
-                     raw ? pentax_lv_raw_row : pentax_scene_row);
+                     raw ? pentax_lv_raw_row : pentax_scene_lv_row);
     if (raw) {
         cpu_enable_ticks();
     }
@@ -977,13 +1054,13 @@ void pentax_lv_picture(void)
  * (pentax_lv_k), so LV AE closes its loop. Without sensor-raw it is the
  * scene, an APPROXIMATION: JPEG YCbCr -> RGB, gamma 2.2 undone, R / 2.1 and
  * B / 1.5 (a daylight camera neutral, INF from the K-1 II raw), white =
- * 4079, 4 x 4 samples per block; it ignores the exposure, so there LV AE
- * moves with the scene (scene-ev) but does not settle. The colour limits
+ * 4079, 4 x 4 samples per block, times the same k (with scene-exposure 0
+ * only 2^scene-ev: LV AE then moves but does not settle). The colour limits
  * +0x38..+0x70 are not decoded (the firmware sets 0..0xFF: every quad
  * passes).
  */
-/* a scene pixel (YCbCr) as linear black-free 12-bit RGGB x ev_q12 / 4096 */
-static void pentax_scene_lin(const uint8_t *p, int ev_q12, int *q)
+/* a scene pixel (YCbCr) as linear black-free 12-bit RGGB x k */
+static void pentax_scene_lin(const uint8_t *p, double k, int *q)
 {
     double cb = p[1] - 128, cr = p[2] - 128;
     double c[3] = {p[0] + 1.402 * cr, p[0] - 0.344136 * cb - 0.714136 * cr,
@@ -991,7 +1068,7 @@ static void pentax_scene_lin(const uint8_t *p, int ev_q12, int *q)
     int s;
 
     for (s = 0; s < 3; s++) {
-        c[s] = pow(MIN(MAX(c[s], 0), 255) / 255, 2.2) * 4079 * ev_q12 / 4096;
+        c[s] = pow(MIN(MAX(c[s], 0), 255) / 255, 2.2) * 4079 * k;
     }
     q[0] = MIN(c[0] / 2.1, 0xFFF);
     q[1] = q[2] = MIN(c[1], 0xFFF);
@@ -1024,7 +1101,8 @@ static void pentax_aeawb(void)
     int wy[4], bx, by, i, j, s;
     bool mem = PENTAX_W20(0x20044F04) & 1;
     bool raw = pentax_geo;
-    double k = raw && !mem ? pentax_lv_k() : 0;
+    double k = mem ? 0 : raw || pentax_scene_exp ? pentax_lv_k() :
+               pentax_ev_q12 / 4096.0;
     uint32_t pa0 = PENTAX_W20(0x2004561C), pa1 = PENTAX_W20(0x2004571C);
     uint32_t pl = PENTAX_W20(0x20045620);
     uint32_t pw = MIN(PENTAX_W20(0x20045628) & 0xFFFFFF, 0x10000) / 2;
@@ -1079,7 +1157,7 @@ static void pentax_aeawb(void)
                 for (bx = 0; bx < nh * 4; bx++) {
                     int q[4];
 
-                    pentax_scene_lin(sc + 3 * bx, pentax_ev_q12, q);
+                    pentax_scene_lin(sc + 3 * bx, k, q);
                     /* 16 samples per block share its quads */
                     i = j * 4 + (bx & 3);
                     pentax_aeawb_quad(q, wy, aev * aeh * (i + 1) / 16 -
@@ -1265,7 +1343,7 @@ static void pentax_aes_frame(void)
             if (pentax_geo) {
                 pentax_raw_cell(j, h, x, 69, 16, 1, lin[x][j]);
             } else {
-                pentax_scene_lin(sc + 3 * j, 4096, lin[x][j]);
+                pentax_scene_lin(sc + 3 * j, 1, lin[x][j]);
             }
         }
     }
@@ -1328,7 +1406,7 @@ static void pentax_unit_done(void *opaque)
         if (!dev && (PENTAX_W20(0x20061204) & 2)) {
             pentax_put_scene(PENTAX_W20(0x200612C0), PENTAX_W20(0x20061300),
                              PENTAX_W20(0x200612D0), PENTAX_W20(0x20061304),
-                             720, 480, false, pentax_scene_row);
+                             720, 480, false, pentax_scene_still_row);
         }
     }
     if (done & 0x40) {
@@ -1543,6 +1621,9 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         } else {
             if (u < 2 && pentax_sraw) {
                 pentax_sraw_readout(u);
+            }
+            if (!u) {
+                pentax_scene_stk = pentax_scene_exp ? pentax_still_k(true) : 1;
             }
             pentax_pw_pend |= 1u << u;
         }

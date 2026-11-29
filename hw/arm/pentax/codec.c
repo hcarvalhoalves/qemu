@@ -198,12 +198,12 @@ static void pentax_raw_encode(bool lj)
  * the IZA resize of that copy. ponytail: a 4:4:4 (JPMODE 0) input is read
  * as 4:2:2 (no still uses it).
  * Without one, the encoder ignores its input planes and compresses the
- * sensor scene (pentax_scene_row) at the asked size; no Custom Image, WB or
- * crop. It then writes that scene into its input planes (pitch
- * +0x410/+0x414, 4:2:x per JPMODE), standing in for the development: the
- * capture review (mode 4) shows the 720x480 preview the encoder read
- * (0xB7475800 here, its XCH 6 copy of B2Y YW1), via XCH 6/1 to 4:2:0 and
- * a CPU copy to the Vram.
+ * sensor scene at the still's exposure (pentax_scene_still_row) at the
+ * asked size; no Custom Image, WB or crop. It then writes that scene into
+ * its input planes (pitch +0x410/+0x414, 4:2:x per JPMODE), standing in
+ * for the development: the capture review (mode 4) shows the 720x480
+ * preview the encoder read (0xB7475800 here, its XCH 6 copy of B2Y YW1),
+ * via XCH 6/1 to 4:2:0 and a CPU copy to the Vram.
  * Without libjpeg the codec only completes.
  */
 static uint32_t pentax_jpg_sta;
@@ -330,7 +330,7 @@ static void pentax_jpg_encode(void)
                 row[3 * i + 2] = cl[sx | 1];
             }
         } else {
-            pentax_scene_row(y, ew, eh, row);
+            pentax_scene_still_row(y, ew, eh, row);
         }
         jpeg_write_scanlines(&c, &rp, 1);
     }
@@ -339,7 +339,7 @@ static void pentax_jpg_encode(void)
     if (!pentax_sraw_at) {
         pentax_put_scene(PENTAX_W20(0x24138430), PENTAX_W20(0x24138410),
                          PENTAX_W20(0x24138434), PENTAX_W20(0x24138414), w, h,
-                         m == 2, pentax_scene_row);
+                         m == 2, pentax_scene_still_row);
     }
     /* JCODSV 0: count only */
     PENTAX_WR(PENTAX_W20(0x24138440), out,

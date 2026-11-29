@@ -144,7 +144,7 @@ qemu_irq pentax_irq(int gic_id);
 uint32_t pentax_lr(void);
 
 /* machine properties */
-extern uint8_t pentax_osd_top, pentax_honor_force;
+extern uint8_t pentax_osd_top, pentax_honor_force, pentax_scene_exp;
 extern int pentax_ev_q12;
 /* sensor-raw-exposure T:ISO:F */
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
@@ -204,6 +204,7 @@ uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val);
 void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
 void pentax_sensor_load(void);
 void pentax_scene_row(int y, int w, int h, uint8_t *ycc);
+void pentax_scene_still_row(int y, int w, int h, uint8_t *ycc);
 void pentax_put_scene(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
                       int w, int h, bool c420,
                       void (*row)(int y, int w, int h, uint8_t *ycc));

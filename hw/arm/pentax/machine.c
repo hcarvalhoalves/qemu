@@ -475,6 +475,13 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "the sensor-raw frame's own exposure T:ISO[:F] (its DNG ExposureTime, "
         "ISO and FNumber, e.g. 1/160:400:8; default 1/125:100:8): the frame "
         "is scaled by the programmed exposure over this");
+    object_class_property_add_uint8_ptr(oc, "scene-exposure",
+                                        &pentax_scene_exp,
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "scene-exposure",
+        "1 (default) = the sensor-image / colour bars follow the exposure "
+        "the firmware sets, as if taken at sensor-raw-exposure; 0 = shown "
+        "as is");
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",
