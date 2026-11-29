@@ -9,6 +9,8 @@ contrib_plugins = [
 'howvec.c',
 'hwprofile.c',
 'ips.c',
+'k1hle.c',
+'k1iitrace.c',
 'stoptrigger.c',
 'traps.c',
 'uftrace.c',
