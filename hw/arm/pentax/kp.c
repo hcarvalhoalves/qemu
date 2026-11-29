@@ -93,6 +93,16 @@ static const PentaxPpuReply kp_ppu[] = {
     { 0x1108, 1, 4, 1, { 3 } },
 };
 
+/*
+ * Readout modes (records {HMAX, 100, 1, VMAX, ...}, FACT from LV memory):
+ * LV mode 10 (758, 1586); zoom x2 / x4 mode 12 (758, 3174); x8 / x16
+ * mode 13 (1620, 1482: a band of full-resolution lines), LT = HMAX x LV's
+ * 10511 / 758 ns. The firmware writes CIS register 0 = 0x24, 0x1C, 0x0C.
+ */
+static const PentaxCisMode kp_cis_modes[] = {
+    { 0x1C, 3174, 10511 }, { 0x0C, 1482, 22464 },
+};
+
 static const PentaxBody kp_body = {
     .entry = 0x40300000,                /* its image A is 3 MB */
     .keys_idle = { 0xFF, 0xFF, 0xFF, 0xFF },
@@ -145,10 +155,11 @@ static const PentaxBody kp_body = {
      * byte not seen), APGC regs 0x1D/0x1E (0x1F/0x20 the same, FUN_40608188,
      * max 0xF80), G = 4095 / (4095 - code) (exact on 4 traced changes). LV
      * VMAX 1586 = FT 16670 us / LT 10511 ns. FACT (expo/exp), default LV
-     * mode only.
+     * mode; zoom from the mode table above.
      */
     .cis = { PENTAX_CIS_SPI, 0, 0, 30, 0, 0, 0x81, 2,
-             { 7, 8, 6 }, { 3, 0, 0 }, { 0x1D, 0x1E, 4 }, 2, 0, 1586, 10511 },
+             { 7, 8, 6 }, { 3, 0, 0 }, { 0x1D, 0x1E, 4 }, 2, 0, 1586, 10511,
+             0, kp_cis_modes, ARRAY_SIZE(kp_cis_modes) },
 };
 
 static void kp_init(MachineState *machine)

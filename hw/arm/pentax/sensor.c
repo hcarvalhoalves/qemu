@@ -118,25 +118,31 @@ static const struct {
 static uint32_t pentax_nrf[2];
 static QEMUTimer *pentax_nr_t[2];
 
-void pentax_scene_row(int y, int w, int h, uint8_t *ycc)
+/* the scene's pixel (x, y) of a w x h picture, YCbCr */
+static const uint8_t *pentax_scene_px(int x, int y, int w, int h)
 {
     static const uint8_t bar[9][3] = {  /* Y Cb Cr: 75% bars, then white */
         {180, 128, 128}, {162, 44, 142}, {131, 156, 44}, {112, 72, 58},
         {84, 184, 198}, {65, 100, 212}, {35, 212, 114}, {16, 128, 128},
         {235, 128, 128}};
+
+    if (pentax_scene) {
+        return pentax_scene +
+               3 * ((int64_t)y * pentax_scene_h / h * pentax_scene_w +
+                    (int64_t)x * pentax_scene_w / w);
+    }
+    if (y >= h * 3 / 4 && (x + pentax_frame * 16) % w < w / 16) {
+        return bar[8];
+    }
+    return bar[x * 8 / w];
+}
+
+void pentax_scene_row(int y, int w, int h, uint8_t *ycc)
+{
     int x;
 
     for (x = 0; x < w; x++) {
-        const uint8_t *p = bar[x * 8 / w];
-
-        if (pentax_scene) {
-            p = pentax_scene +
-                3 * ((int64_t)y * pentax_scene_h / h * pentax_scene_w +
-                     (int64_t)x * pentax_scene_w / w);
-        } else if (y >= h * 3 / 4 && (x + pentax_frame * 16) % w < w / 16) {
-            p = bar[8];
-        }
-        memcpy(ycc + 3 * x, p, 3);
+        memcpy(ycc + 3 * x, pentax_scene_px(x, y, w, h), 3);
     }
 }
 
@@ -244,8 +250,9 @@ void pentax_put_scene(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
  * register file. With sensor-raw the frame is scaled by the exposure they
  * program, relative to the raw's own (sensor-raw-exposure T:ISO:F, default
  * 1/125 s ISO 100 F8), i.e. the scene's light is the raw's times scene-ev:
- *  LV: t = (SVR x VMAX + VMAX - (SHR x shr_mul - shr_sub)) x LT, the
- *    inverse of the firmware's debug conversion (FUN_4062d798); times the
+ *  LV: t = (SVR x VMAX + VMAX - (SHR x shr_mul - shr_sub)) x LT (VMAX and
+ *    LT of the readout mode the CIS is in: PentaxCis.modes), the inverse
+ *    of the firmware's debug conversion (FUN_4062d798); times the
  *    analog gain 4095 / (4095 - code) and the PRO digital gains (u16 Gr
  *    0x20041308 x 0x20040F08 / 0x100 each; the firmware writes them every
  *    LV frame, 0 counts as 1x before that); times (F_raw / F)^2, F the
@@ -357,17 +364,25 @@ static double pentax_lv_k(void)
     static double lg;
     static uint32_t lf;
     const PentaxCis *c = &pentax_body->cis;
-    int64_t l = (int64_t)pentax_cis_field(&c->svr) * c->vmax + c->vmax -
-                ((int64_t)pentax_cis_field(&c->shr) * c->shr_mul - c->shr_sub);
-    double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain();
+    int64_t vmax = c->vmax, l;
+    double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain(), lt = c->lt_ns;
     uint32_t t_us, f_c;
+    unsigned i;
 
     if (c->bus == PENTAX_CIS_NONE) {
         return k;
     }
+    for (i = 0; i < c->nmodes; i++) {               /* zoom: its timing */
+        if (pentax_cis_reg[c->mode_reg] == c->modes[i].val) {
+            vmax = c->modes[i].vmax;
+            lt = c->modes[i].lt_ns;
+        }
+    }
+    l = pentax_cis_field(&c->svr) * vmax + vmax -
+        ((int64_t)pentax_cis_field(&c->shr) * c->shr_mul - c->shr_sub);
     l = MAX(l, 1);
     pentax_sraw_ref(&t_us, &f_c);
-    k *= l * c->lt_ns * 1e-3 * g / (t_us * pentax_sraw_iso / 100);
+    k *= l * lt * 1e-3 * g / (t_us * pentax_sraw_iso / 100);
     if (pentax_mech[2]) {
         k *= pow((double)f_c / pentax_mech[2], 2);
     }
@@ -512,9 +527,30 @@ static void pentax_scene_scale(uint8_t *ycc, int w, double k)
     }
 }
 
+/*
+ * LV zoom: the part of the picture the IZA LV job shows (pentax_lv_window),
+ * as fractions u0, v0, du, dv of its width and height.
+ */
+static double pentax_lv_win[4] = {0, 0, 1, 1};
+
+static bool pentax_lv_zoomed(void)
+{
+    return pentax_lv_win[2] < 1 || pentax_lv_win[3] < 1;
+}
+
 static void pentax_scene_lv_row(int y, int w, int h, uint8_t *ycc)
 {
-    pentax_scene_row(y, w, h, ycc);
+    const double *z = pentax_lv_win;
+    int x, sy = MIN(MAX((z[1] + z[3] * (y + 0.5) / h) * h, 0), h - 1);
+
+    if (!pentax_lv_zoomed()) {
+        pentax_scene_row(y, w, h, ycc);
+    }
+    for (x = 0; pentax_lv_zoomed() && x < w; x++) {
+        int sx = MIN(MAX((z[0] + z[2] * (x + 0.5) / w) * w, 0), w - 1);
+
+        memcpy(ycc + 3 * x, pentax_scene_px(sx, sy, w, h), 3);
+    }
     pentax_scene_scale(ycc, w, pentax_scene_lvk);
 }
 
@@ -886,14 +922,24 @@ static void pentax_raw_cell(int cx, int nx, int cy, int ny, int step,
                             double k, int *q)
 {
     static struct {
-        int nx, ny, step;
+        int nx, ny, step, win[4];
         uint16_t *v;
     } rc[3];
     const PentaxRawGeo *g = pentax_geo;
     int c = step == 2 ? 0 : step == 8 ? 1 : 2, s;
+    /* the LV picture (step 2) takes the zoom window, in quads */
+    int win[4] = {0, 0, g->cw / 2, g->ch / 2};
     const uint16_t *v;
 
-    if (rc[c].nx != nx || rc[c].ny != ny || rc[c].step != step) {
+    if (step == 2 && pentax_lv_zoomed()) {
+        for (s = 0; s < 4; s++) {
+            win[s] = lrint(pentax_lv_win[s] * (s & 1 ? g->ch : g->cw) / 2);
+        }
+        win[2] = MAX(MIN(win[2], g->cw / 2 - win[0]), 1);
+        win[3] = MAX(MIN(win[3], g->ch / 2 - win[1]), 1);
+    }
+    if (rc[c].nx != nx || rc[c].ny != ny || rc[c].step != step ||
+        memcmp(rc[c].win, win, sizeof(win))) {
         int x, y;
 
         g_free(rc[c].v);
@@ -901,15 +947,19 @@ static void pentax_raw_cell(int cx, int nx, int cy, int ny, int step,
         rc[c].nx = nx;
         rc[c].ny = ny;
         rc[c].step = step;
+        memcpy(rc[c].win, win, sizeof(win));
         for (y = 0; y < ny; y++) {
             for (x = 0; x < nx; x++) {
-                int x0 = g->x0 + x * (g->cw / 2) / nx * 2;
-                int x1 = g->x0 + (x + 1) * (g->cw / 2) / nx * 2;
-                int y0 = g->y0 + y * (g->ch / 2) / ny * 2;
-                int y1 = g->y0 + (y + 1) * (g->ch / 2) / ny * 2;
+                int x0 = g->x0 + (win[0] + x * win[2] / nx) * 2;
+                int x1 = g->x0 + (win[0] + (x + 1) * win[2] / nx) * 2;
+                int y0 = g->y0 + (win[1] + y * win[3] / ny) * 2;
+                int y1 = g->y0 + (win[1] + (y + 1) * win[3] / ny) * 2;
                 uint16_t *o = rc[c].v + ((size_t)y * nx + x) * 4;
                 int64_t sum[4] = {0};
                 int n = 0, i, j;
+
+                x1 = MAX(x1, x0 + 2);       /* zoomed past 1:1: one quad */
+                y1 = MAX(y1, y0 + 2);
 
                 for (j = y0; j < y1; j += step) {
                     const uint8_t *r = pentax_sraw +
@@ -975,7 +1025,7 @@ static void pentax_lv_raw_row(int y, int w, int h, uint8_t *ycc)
     static struct {
         int w, h, m[9], yc[9];
         uint32_t tc, wb[4];
-        double k;
+        double k, win[4];
         uint8_t tone[2048], lut[0x300];
     } key, nk;
     static uint8_t *frame;
@@ -995,6 +1045,7 @@ static void pentax_lv_raw_row(int y, int w, int h, uint8_t *ycc)
             nk.wb[i] = PENTAX_W20(0x2006004C + 4 * i);
         }
         nk.k = pentax_lv_k();
+        memcpy(nk.win, pentax_lv_win, sizeof(nk.win));
         memcpy(nk.tone, b.tone, sizeof(nk.tone));
         memcpy(nk.lut, b.lut, sizeof(nk.lut));
         if (!frame || memcmp(&nk, &key, sizeof(key))) {
@@ -1009,10 +1060,64 @@ static void pentax_lv_raw_row(int y, int w, int h, uint8_t *ycc)
     memcpy(ycc, frame + (size_t)y * w * 3, w * 3);
 }
 
+/*
+ * LV zoom (FACT, K-1 II and KP traces): the IZA LV job is an AFFINE pass
+ * (slot 5, matrix as in playback's rotate, display.c) from the B2Y frame
+ * in port 0 to the 720x480 port 1: sx = m0 + m2 x, sy = m1 + m5 y. LV:
+ * m0 = m1 = 0, m2 x 720 and m5 x 480 = the B2Y window PDIHSIZ x PDIVSIZ
+ * 0x20061140/44 (K-1 II 2444x978, a 1/3 H x 1/5 V readout; KP 2000x800).
+ * OK magnifies: the sensor changes readout mode (K-1 II and KP x2/x4:
+ * 1/3 x 1/3, 2444x1630 / 2000x1334, the whole picture) and the matrix
+ * picks the centre (m2 = m5), the 4-way pad moves m0/m1. KP x8/x16: a
+ * 1:1 band of 6000x1200 lines. So the window is (m0, m1) + (m2, m5) x port
+ * 1 in the B2Y window; its lines cover the picture height times band =
+ * PDIVSIZ / PDIHSIZ x m2 / m5 x 3:2 (the matrix keeps the picture's
+ * aspect, so the vertical subsampling is m2 / m5 times the horizontal).
+ * ponytail: the band is centred (the KP's band origin, INF CIS registers
+ * 0x0A/0x0B, is not decoded) and the picture is 3:2; within 1% of the
+ * whole picture is the whole picture, as LV's matrix maps to 2443 of
+ * 2444 columns.
+ */
+static void pentax_lv_window(void)
+{
+    uint32_t l = PENTAX_IZA(0x80C + 0x20 * 5), s1 = PENTAX_IZA(0x260), t[21];
+    double ph = PENTAX_W20(0x20061140) & 0x3FFF;
+    double pv = PENTAX_W20(0x20061144) & 0x3FFF;
+    double *z = pentax_lv_win, m[6], band;
+    int32_t r[6];
+    int i;
+
+    z[0] = z[1] = 0;
+    z[2] = z[3] = 1;
+    if (!l || !ph || !pv) {
+        return;
+    }
+    PENTAX_RD(l, t, sizeof(t));
+    PENTAX_RD(le32_to_cpu(t[20]), r, sizeof(r));
+    for (i = 0; i < 6; i++) {
+        m[i] = (int32_t)le32_to_cpu(r[i]) / 65536.0;
+    }
+    if (m[3] || m[4] || m[2] <= 0 || m[5] <= 0) {
+        return;                                 /* not a crop */
+    }
+    band = MIN(pv / ph * m[2] / m[5] * 1.5, 1);
+    z[0] = m[0] / ph;
+    z[1] = (1 - band) / 2 + band * m[1] / pv;
+    z[2] = m[2] * (s1 & 0xFFFF) / ph;
+    z[3] = band * m[5] * (s1 >> 16 & 0x3FFF) / pv;
+    if (fabs(z[0]) < 0.01 && fabs(z[1]) < 0.01 && z[2] > 0.99 &&
+        z[3] > 0.99) {
+        z[0] = z[1] = 0;
+        z[2] = z[3] = 1;
+    }
+}
+
 void pentax_lv_picture(void)
 {
     uint32_t sz = PENTAX_IZA(0x260);
     bool raw = pentax_geo;
+
+    pentax_lv_window();
 
     if (raw) {
         cpu_disable_ticks();            /* host time is not guest time */

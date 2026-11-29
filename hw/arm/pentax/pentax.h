@@ -85,6 +85,12 @@ typedef struct {
     uint8_t hbits;
 } PentaxCisField;
 
+/* a readout mode with its own frame timing: CIS register mode_reg = val */
+typedef struct {
+    uint8_t val;
+    uint16_t vmax, lt_ns;
+} PentaxCisMode;
+
 typedef struct {
     uint8_t bus;                        /* PentaxCisBus */
     uint32_t ce, clk;                   /* GPIO ports: CE; clock and data */
@@ -94,6 +100,9 @@ typedef struct {
     uint8_t shr_mul, shr_sub;           /* lines from the end: SHR*mul - sub */
     uint16_t vmax;                      /* LV lines per frame */
     uint16_t lt_ns;                     /* LV line time */
+    uint16_t mode_reg;                  /* other modes (zoom): their timing */
+    const PentaxCisMode *modes;
+    unsigned nmodes;
 } PentaxCis;
 
 typedef struct PentaxBody {
