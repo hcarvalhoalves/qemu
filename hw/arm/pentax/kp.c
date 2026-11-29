@@ -1,0 +1,177 @@
+/*
+ * PENTAX KP (fw 1.31) on the shared PENTAX core: -M pentax-kp.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "pentax.h"
+
+/*
+ * Keys: A's key scan is FUN_400d2d3c (FUN_400d2600 only on board revision
+ * >= 2, [0x40200824] & 0xf, FUN_400d33c8); switch ids and bitmap bits are
+ * the KP's own (names FUN_4037486c, locations 0x40106994). Rows (verified
+ * at the status screen and in the menus): row 0 bit 0 OK, 1 INFO, 2 MENU;
+ * row 1 bits 0-3 left/right/up/down, bit 4 sw_afmdsel; row 2 bits 0-2
+ * function dial, bit 3 sw_raw (Fx1, RAW+), bit 4 sw_flpop, bit 5 sw_live,
+ * bit 6 sw_movie, bit 7 sw_erase (Fx2 when shooting: Electronic Level);
+ * row 3 bits 4-7 mode dial, bits 0-3 setting dial. Reg 1: bit 3 xvavset
+ * (EV), bit 5 green as on the K-1 II, but bit 2 is the KP's USB cable
+ * (byte 4 bit 4, debounced), so O (K-1 II ISO) is not mapped. All rows
+ * idle 0xFF (no active-high bit).
+ * L = sw_live, a toggle (each release flips the line; releases, unlike
+ * key-downs, are never autorepeated by ui/kbd-state.c): the KP GUI keeps
+ * live view only while the line reads pressed (held L: mode 2, then the
+ * LV screen mode 3 about 3 s later; release: mode 1 and LV stops,
+ * FUN_4049e924 -> FUN_406cd348), so a momentary press entered and left
+ * LV. Inferred: the firmware treats it as a level; ponytail: no "held"
+ * state for L. sw_movie (row 2 bit 6) is not mapped (not tried since the
+ * LV fixes).
+ * Row 1 bit 5 (sw_afmode) and reg 1 bits 0/1 (ids 0x15/0x19) reach the
+ * bitmap but not the GUI's translator table 0x40D976C4, not mapped.
+ */
+static const PentaxKey kp_keys[] = {
+    { Q_KEY_CODE_I,           PK_ROW0, 0x02 },  /* INFO */
+    { Q_KEY_CODE_M,           PK_ROW0, 0x04 },  /* MENU */
+    { Q_KEY_CODE_LEFT,        PK_ROW1, 0x01 },
+    { Q_KEY_CODE_RIGHT,       PK_ROW1, 0x02 },
+    { Q_KEY_CODE_UP,          PK_ROW1, 0x04 },
+    { Q_KEY_CODE_DOWN,        PK_ROW1, 0x08 },
+    { Q_KEY_CODE_BACKSPACE,   PK_ROW2, 0x80 },  /* erase / Fx2 */
+    { Q_KEY_CODE_DELETE,      PK_ROW2, 0x80 },
+    { Q_KEY_CODE_R,           PK_ROW2, 0x08 },  /* sw_raw, Fx1 */
+    { Q_KEY_CODE_F,           PK_ROW1, 0x10 },  /* sw_afmdsel */
+    { Q_KEY_CODE_X,           PK_ROW2, 0x10 },  /* sw_flpop */
+    { Q_KEY_CODE_L,           PK_ROW2, 0x20, true },    /* sw_live */
+};
+
+/*
+ * Dials (A FUN_400d2d3c), Gray codes; names verified on screen, the
+ * cyclic position order is inferred from one-bit steps. Mode dial: row 3
+ * high nibble, 3 AUTO, 1 P, 5 Sv, 7 Tv, 6 Av, 14 TAv, 15 M (idle), 12 B
+ * (13 reads as 12), 8 USER5, 9 USER4, 11 USER3, 10 USER2, 2 USER1; 0 and
+ * 4 change nothing. Keys 1-9, 0 = AUTO P Sv Tv Av TAv M B U1 U2 (kp_md is
+ * indexed by the digit). Function dial: row 2 bits 0-2 (6 reads as 7),
+ * 4 C1, 5 C2, 1 C3, 0 CH/CL, 2 HDR, 3 AE, 7 "--" (idle); ';' / '\'' step
+ * it. Setting dial: row 3 low nibble, 14 detents (FUN_400d252c); '-' /
+ * '=' step it (bitmap byte 10 = +1 / -1).
+ * ponytail: USER3-5 have no key (codes 11, 9, 8); add keys if needed.
+ */
+static const uint8_t kp_md[10] = { 10, 3, 1, 5, 7, 6, 14, 15, 12, 2 };
+static const uint8_t kp_fd[7] = { 4, 5, 1, 0, 2, 3, 7 };
+static const uint8_t kp_sd[14] = { 0xF, 0xD, 9, 0xB, 3, 1, 5, 7, 6, 2,
+                                   0xA, 8, 0xC, 0xE };
+
+static const PentaxDial kp_dials[] = {
+    { 3, 4, 0xF0, kp_md, 10, 0, 0, 0 },        /* mode dial: digits */
+    { 2, 0, 0x07, kp_fd, 7, 6, Q_KEY_CODE_SEMICOLON, Q_KEY_CODE_APOSTROPHE },
+    { 3, 0, 0x0F, kp_sd, 14, 0, Q_KEY_CODE_MINUS, Q_KEY_CODE_EQUAL },
+};
+
+/*
+ * CpuInformation lengths (KP tables 0x40aa83fc / 0x40aa80a8, items
+ * 0x40aa8478): 0x41 is 5 bytes (byte 4 item 16, mask 0xFF; meaning
+ * unknown, 0), 0x4E 10, new 0x53 (2) and 0x75 (0). Bytes 0-1 have the
+ * K-1 II items, so the same {FF, FE} reply. With K-1 II lengths the KP
+ * dropped the frames: "cpu startup step 1 error!!!" and
+ * TriggerShutDown(3) (door open).
+ */
+static const PentaxMcuReply kp_mcu[] = {
+    { 0x40, 3 }, { 0x41, 5 }, { 0x47, 4 }, { 0x4E, 10 }, { 0x51, 39 },
+    { 0x53, 2 }, { 0x58, 2 }, { 0x5E, 39 }, { 0x5F, 26 }, { 0x72, 1 },
+    { 0x73, 1 }, { 0x74, 1 }, { 0x7E, 5 }, { 0x7F, 1 },
+};
+
+/*
+ * The LV start (FUN_40673c10) polls PPU register 0x1108 (a 2- or 4-byte
+ * data phase) for SLVS-EC training complete (bit 1, FUN_4098abc0) and
+ * standby-in complete (bit 0, FUN_4098ac4c); with zeros it printed
+ * "TRAINING COMPLETE NG" 20 times per try and gave up ("SLVS-EC Training
+ * Retry NG"). ponytail: those two bits read set (the K-1 II has no SLVS-EC
+ * link).
+ */
+static const PentaxPpuReply kp_ppu[] = {
+    { 0x1108, 1, 4, 1, { 3 } },
+};
+
+static const PentaxBody kp_body = {
+    .entry = 0x40300000,                /* its image A is 3 MB */
+    .keys_idle = { 0xFF, 0xFF, 0xFF, 0xFF },
+    .keys = kp_keys, .nkeys = ARRAY_SIZE(kp_keys),
+    .dials = kp_dials, .ndials = ARRAY_SIZE(kp_dials),
+    .mcu = kp_mcu, .nmcu = ARRAY_SIZE(kp_mcu),
+    .ppu = kp_ppu, .nppu = ARRAY_SIZE(kp_ppu),
+    /*
+     * Timer ch3: the LV start (FUN_40673c10 at 0x40673ce8 -> FUN_409fb8d4,
+     * then FUN_409fb8e4) loads it with a 120 us one-shot (FUN_40534b84:
+     * ctrl 0x1002, reload +8, RELD 0x10 off, INTE 0x8, TRG 0x1) and waits
+     * with no timeout for flag 2, which the IRQ 0x83 listener FUN_409fabc8
+     * sets (0x83 = the timer object's irq field +0x2c, ch3; ISR vtable
+     * +0x3c, FUN_4053496c). With every channel live, A's 1 ms tick (ch1,
+     * reload 0x6977, ctrl 0x1e, ISR writes from 0x400ce1f8) and its ch7/ch8
+     * one-shots started too and the KP booted ~13x slower in firmware time
+     * (StartupMode at 5.3 s, was 0.38 s); the K-1 II has never had timer
+     * IRQs and its verified runs depend on that. Widen when a firmware
+     * wait needs another channel.
+     */
+    .tmr_irqs = 1u << 3,
+    /*
+     * The port init (lr 0x40313acc) writes the SRIC CS 0 and the SRIC
+     * driver raises it (lr 0x4036596c) only after the MCU start-up
+     * frames, which then got no reply ("cpu startup step 1 error", door
+     * read open). ponytail: the line counts as high until B first drives
+     * it high (a pull-up, inferred); exact wiring unknown.
+     */
+    .sric_cs_pullup = true,
+    /*
+     * EXIU ch 30 (GIC 0xDA): its handler FUN_40989710 (r1 == 0xda) posts
+     * 0x5025001 to LiveViewService, which sets flag 8 (FUN_406708ec,
+     * 0x40670c50); the LV frame step FUN_406773c8 waits for it (1 s) and
+     * without it printed "[LVS] WaitForProcess() NG PATTERN:0x00000008"
+     * and restarted the sensor every second. ponytail: one pulse per VD.
+     */
+    .lv_exiu_pulse = true,
+    /*
+     * The JPEG rate passes of a large picture ask for 1/8 and 1/4 of the
+     * input at +0x1C x +0x18 (JpegPipe FUN_403b2a9c multiplies the count
+     * by 64 / 16); with full-size counts the KP took a sensor-raw main
+     * picture for 64 times its size and re-encoded it at the coarsest
+     * quantization.
+     */
+    .jpeg_rate_size = true,
+    /*
+     * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
+     * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2
+     * (FUN_40607b94), frames reg 3 (1 at the one traced long step; a high
+     * byte not seen), APGC regs 0x1D/0x1E (0x1F/0x20 the same, FUN_40608188,
+     * max 0xF80), G = 4095 / (4095 - code) (exact on 4 traced changes). LV
+     * VMAX 1586 = FT 16670 us / LT 10511 ns. FACT (expo/exp), default LV
+     * mode only.
+     */
+    .cis = { PENTAX_CIS_SPI, 0, 0, 30, 0, 0, 0x81, 2,
+             { 7, 8, 6 }, { 3, 0, 0 }, { 0x1D, 0x1E, 4 }, 2, 0, 1586, 10511 },
+};
+
+static void kp_init(MachineState *machine)
+{
+    pentax_init(machine, &kp_body);
+}
+
+static void kp_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PENTAX KP 1.31 (Milbeaut PRIME IV, Cortex-A9 MPCore)";
+    mc->init = kp_init;
+}
+
+static const TypeInfo kp_type = {
+    .name = MACHINE_TYPE_NAME("pentax-kp"),
+    .parent = TYPE_PENTAX_MACHINE,
+    .class_init = kp_class_init,
+};
+
+static void kp_register_types(void)
+{
+    type_register_static(&kp_type);
+}
+type_init(kp_register_types)

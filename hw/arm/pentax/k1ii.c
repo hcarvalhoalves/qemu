@@ -1,0 +1,106 @@
+/*
+ * PENTAX K-1 Mark II (fw 2.51) on the shared PENTAX core: -M pentax-k1ii.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "pentax.h"
+
+/*
+ * Keys (A's key scan FUN_400be97c, location table 0x40A51D44): row 0 bit 0
+ * OK (common), 1-4 left/right/up/down, 5 INFO, 6 MENU; row 1 bit 0 LV,
+ * bit 2 afmode (active-high: rows idle {FF, FB, FF, FF}); row 2 bit 4
+ * erase; reg 1 bit 2 ISO.
+ * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8).
+ * ponytail: which code is which dial position is unknown (FUN_4041ac54 maps
+ * them); keys 1-9 give codes 1,2,3,5..10, 0 the boot code 0xF.
+ */
+static const PentaxKey k1ii_keys[] = {
+    { Q_KEY_CODE_LEFT,        PK_ROW0, 0x02 },
+    { Q_KEY_CODE_RIGHT,       PK_ROW0, 0x04 },
+    { Q_KEY_CODE_UP,          PK_ROW0, 0x08 },
+    { Q_KEY_CODE_DOWN,        PK_ROW0, 0x10 },
+    { Q_KEY_CODE_I,           PK_ROW0, 0x20 },  /* INFO */
+    { Q_KEY_CODE_M,           PK_ROW0, 0x40 },  /* MENU */
+    { Q_KEY_CODE_L,           PK_ROW1, 0x01 },  /* LV */
+    { Q_KEY_CODE_BACKSPACE,   PK_ROW2, 0x10 },  /* erase */
+    { Q_KEY_CODE_DELETE,      PK_ROW2, 0x10 },
+    { Q_KEY_CODE_O,           PK_REG1, 0x04 },  /* ISO */
+};
+
+static const uint8_t k1ii_md[10] = { 0xF, 1, 2, 3, 5, 6, 7, 8, 9, 10 };
+
+static const PentaxDial k1ii_dials[] = {
+    { 2, 0, 0x0F, k1ii_md, 10, 0, 0, 0 },      /* mode dial: digits */
+};
+
+/* CpuInformation lengths: see pentax_mcu_info (io.c). */
+static const PentaxMcuReply k1ii_mcu[] = {
+    { 0x40, 3 }, { 0x41, 4 }, { 0x47, 4 }, { 0x4E, 11 }, { 0x51, 39 },
+    { 0x58, 2 }, { 0x5E, 39 }, { 0x5F, 26 }, { 0x72, 1 }, { 0x73, 1 },
+    { 0x74, 1 }, { 0x7E, 5 }, { 0x7F, 1 },
+};
+
+/*
+ * PPU_ISP_REG register 0x50 (FUN_403242c8): optical-black levels R, Gr,
+ * Gb, B, u32 x 0x100 (FUN_404f2770 fields 8-14, FUN_405ad50c / 0x100) in
+ * a 32-byte data phase. Zeros were "AbnormalObB2 0" and an LV restart
+ * every frame (FUN_405ad5c0 -> FUN_405b28ec), which reset the LV 3A.
+ * ponytail: 0x205 = the level the firmware expects
+ * (LiveViewService+0xF568..F56E), not a measured sensor OB.
+ */
+static const PentaxPpuReply k1ii_ppu[] = {
+    { 0x50, 32, 32, 16, { 0, 5, 2, 0, 0, 5, 2, 0, 0, 5, 2, 0, 0, 5, 2, 0 } },
+};
+
+static const PentaxBody k1ii_body = {
+    .entry = 0x40200000,
+    .keys_idle = { 0xFF, 0xFB, 0xFF, 0xFF },
+    .keys = k1ii_keys, .nkeys = ARRAY_SIZE(k1ii_keys),
+    .dials = k1ii_dials, .ndials = ARRAY_SIZE(k1ii_dials),
+    .mcu = k1ii_mcu, .nmcu = ARRAY_SIZE(k1ii_mcu),
+    .ppu = k1ii_ppu, .nppu = ARRAY_SIZE(k1ii_ppu),
+    /*
+     * No timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
+     * before any ch2 traffic, no LV EXIU pulse; the JPEG rate passes also
+     * ask for 1/8 sizes, but its rate control was verified with full-size
+     * counts.
+     */
+    /*
+     * CIS: FUN_405024f0 sends {02, reg, val} when a value changed, which
+     * FUN_4046a030 bit-bangs (ports 0x9E CE = 0xD000203C bit 7, 0x71 CLK
+     * = 0xD0002028 bit 2, 0x72 DATA = bit 3). SHR regs 6/7 = AE lines + 1,
+     * SVR regs 2/3, gain regs 0x22/0x23 (0x24-0x29 the same for Gr/Gb/B),
+     * G = 4095 / (4095 - code) (FUN_405042b0; ISO 400 still = 0xBFF).
+     * LV VMAX 1404 = FT 16680 us / LT 11881 ns, the sensor wrapper's
+     * getters (vtable 0x40DD30E0 +0x1C/+0x20). FACT from traces (expo/exp);
+     * the default LV mode only (zoom and movie modes not measured).
+     */
+    .cis = { PENTAX_CIS_GPIO, 0xD000203C, 0xD0002028, 7, 2, 3, 0x02, 1,
+             { 6, 7, 6 }, { 2, 3, 4 }, { 0x22, 0x23, 4 }, 1, 1, 1404, 11881 },
+};
+
+static void k1ii_init(MachineState *machine)
+{
+    pentax_init(machine, &k1ii_body);
+}
+
+static void k1ii_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PENTAX K-1 Mark II 2.51 (Milbeaut PRIME IV, Cortex-A9 MPCore)";
+    mc->init = k1ii_init;
+}
+
+static const TypeInfo k1ii_type = {
+    .name = MACHINE_TYPE_NAME("pentax-k1ii"),
+    .parent = TYPE_PENTAX_MACHINE,
+    .class_init = k1ii_class_init,
+};
+
+static void k1ii_register_types(void)
+{
+    type_register_static(&k1ii_type);
+}
+type_init(k1ii_register_types)

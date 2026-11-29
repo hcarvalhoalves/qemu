@@ -1,0 +1,503 @@
+/*
+ * PENTAX bodies on the Socionext Milbeaut "PRIME IV" (Cortex-A9 MPCore):
+ * the shared machine core. Each body is a machine type of its own over
+ * this core (k1ii.c: -M pentax-k1ii, K-1 Mark II fw 2.51; kp.c: -M
+ * pentax-kp, KP fw 1.31), and what differs between them is data in its
+ * PentaxBody (pentax.h).
+ *
+ * Memory map from the firmware's own L1 page table (K-1 II @0x40E48000).
+ * Real models: Arm A9 MPCore private block (SCU/GIC/timers), PL310, two
+ * SDHCI (the card host gets an SD card from -drive if=sd; hw/sd/sdhci.c
+ * keeps ADMA2 addresses byte-exact for it). Board models: MFS UART (6 ch,
+ * ch5 = console on serial0), IPCU mailboxes with interrupts (soc.c), the
+ * body sub-MCU on MFS ch2 + GPIO handshakes, A's DPU IO expander on MFS
+ * ch1, EXIU, host keyboard -> body buttons/dials (io.c), a Denali NAND
+ * controller (no chip answering unless nand-image= gives one) and the DMA
+ * channel its driver uses (nand.c), the TransRect fill/copy engine, LCD
+ * VSYNC and scan-out (NV12 main layer + OSD planes -> a 720x480 console),
+ * the IZA image engine (rotate, resize, fill as used by playback;
+ * display.c), the RAW codec and the JPEG codec (codec.c) and, for live
+ * view and stills, a mock image sensor (frame clock, picture, sensor-raw
+ * readout and B2Y development, AE/AWB statistics) and the PPU link
+ * (sensor.c). Every other device window is a RAM-like register file
+ * (reads return the last value written, 0 by default); a table of
+ * overrides forces the bits the firmware polls.
+ *
+ * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
+ *        [,honor-force=0|1][,sensor-image=JPEG][,sensor-raw=FILE]
+ *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
+ *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
+ *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
+ *   image B entry, in Secure SVC, MMU off). mmio-log records every write
+ *   to the imaging pipeline windows (0x20000000-0x27FFFFFF,
+ *   0xD0000000-0xD00FFFFF except GPIO 0xD0002xxx) as "cpu addr size value
+ *   lr" (hex).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include <math.h>
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "cpu.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/qdev.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/loader.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/cpu/a9mpcore.h"
+#include "hw/sd/sdhci.h"
+#include "hw/sd/sd.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "target/arm/cpu-qom.h"
+#include "pentax.h"
+
+const PentaxBody *pentax_body;          /* the machine's body */
+
+#define PENTAX_DDR_BASE   0x40000000
+#define PENTAX_PERIPHBASE 0xF8100000
+
+static DeviceState *pentax_gic;
+static FILE *pentax_mmio_log;
+static char *pentax_mmio_log_path;
+uint8_t *pentax_w20, *pentax_d0;
+
+qemu_irq pentax_irq(int gic_id)
+{
+    return qdev_get_gpio_in(pentax_gic, gic_id - 32);
+}
+
+uint32_t pentax_lr(void)
+{
+    return current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0;
+}
+
+static void pentax_cpu_reset(void *opaque)
+{
+    CPUState *cs = opaque;
+
+    cpu_reset(cs);
+    cpu_set_pc(cs, pentax_body->entry);
+}
+
+/*
+ * Read overrides inside the register-file windows:
+ * read = (stored & keep) | set. Each entry cites the polling code.
+ */
+static const struct {
+    hwaddr addr; uint32_t keep, set; const char *why;
+} pentax_ovr[] = {
+    /* 0x4067EA58 (FUN_4067ea4c): clears bit0 of +0/+8, waits [+0x24] bit0 */
+    { 0x20010024, 0, 0x1, "MXIC TCFMD ready" },
+    /* FUN_402229cc/FUN_4021bed0: b7 ready (no timeout), b6 osc OK, b3/4 0 */
+    { 0xD0003000, 0, 0xC0, "RTC status" },
+    /* 0x40312B08: codec CPU start-up poll waits bits[1:0] == 3 */
+    { 0xD0020000, ~3u, 3, "H.264 codec CPU ready" },
+    /* FUN_4046a030: sensor serial busy bit31 must read 0 */
+    { 0xD000501C, 0x7FFFFFFF, 0, "AFE serial not busy" },
+    /* AHIP face-detect init expects version 0x221 (else returns -6) */
+    { 0x2414040C, 0, 0x221, "AHIP version" },
+    /* LV start resets the AHIP (+0x400 bit 8) and spins until it clears */
+    { 0x24140400, ~0x100u, 0, "AHIP reset done" },
+    /* IZA start FUN_40303714 waits bit0 (unit-table access ready) per unit */
+    { 0x20080020, ~0u, 1, "IZA table ready" },
+    /* USB: bit0 = 0 before PHY reset */
+    { 0x38010004, ~1u, 0, "USB PHY" },
+};
+
+/* ---- RAM-like register-file windows ---------------------------------- */
+
+/*
+ * Each unit answers its own registers through a read and a write hook;
+ * the register sets are disjoint. The timer and 0x3F000000 reads answer
+ * at once, the override table comes last.
+ */
+static uint64_t pentax_win_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PentaxWin *w = opaque;
+    hwaddr pa = w->base + addr;
+    uint32_t val = ldn_le_p(w->mem + addr, size);
+    int i;
+
+    if (pentax_soc_rd(pa, &val)) {
+        return val;
+    }
+    if (pa == 0x3F000000) {
+        /*
+         * B FUN_4023d268 sets bit0, waits for bits 16 and 8, clears bit0,
+         * waits for both to drop (verified); "ack follows request" is likely.
+         */
+        return (val & ~0x10100) | (val & 1 ? 0x10100 : 0);
+    }
+    val = pentax_display_rd(pa, val);
+    val = pentax_codec_rd(pa, val);
+    val = pentax_sensor_rd(pa, val);
+    val = pentax_io_rd(w, pa, size, val);
+    val = pentax_nand_rd(pa, val);
+    for (i = 0; i < ARRAY_SIZE(pentax_ovr); i++) {
+        if (pentax_ovr[i].addr == pa) {
+            val = (val & pentax_ovr[i].keep) | pentax_ovr[i].set;
+        }
+    }
+    if (!w->quiet) {
+        qemu_log_mask(LOG_UNIMP, "k1ii: rd 0x%08" HWADDR_PRIx "/%u -> 0x%x\n",
+                      pa, size, val);
+    }
+    return val;
+}
+
+static void pentax_win_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    PentaxWin *w = opaque;
+    hwaddr pa = w->base + addr;
+    uint32_t p0b = pentax_d0 ? PENTAX_GPIO(0xD000202C) : 0;
+    uint32_t cs0 = pentax_d0 ? PENTAX_GPIO(0xD0002038) : 0;
+
+    stn_le_p(w->mem + addr, size, val);
+    pentax_display_wr(w, addr, pa, val);
+    pentax_sensor_wr(w, addr, pa, val);
+    pentax_codec_wr(w, addr, pa, val);
+    pentax_soc_wr(w, addr, pa, val);
+    pentax_io_wr(pa, val, p0b, cs0);
+    pentax_nand_wr(pa, val);
+    /* ponytail: GPIO 0xD0002xxx is bit-banged ~40k writes/s, keep it out */
+    if (w->log && pentax_mmio_log && (pa & ~0xfffULL) != 0xD0002000) {
+        fprintf(pentax_mmio_log, "%d %08" HWADDR_PRIx " %u %08" PRIx64
+                " %08x\n", current_cpu ? current_cpu->cpu_index : -1, pa,
+                size, val, pentax_lr());
+    }
+    if (!w->quiet) {
+        qemu_log_mask(LOG_UNIMP, "k1ii: wr 0x%08" HWADDR_PRIx "/%u = 0x%"
+                      PRIx64 " lr=%08x\n", pa, size, val, pentax_lr());
+    }
+}
+
+static const MemoryRegionOps pentax_win_ops = {
+    .read = pentax_win_read,
+    .write = pentax_win_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8, /* LDRD/STRD, split by impl */
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ---- board ------------------------------------------------------------ */
+
+static MemoryRegion *pentax_ram(const char *name, hwaddr base, uint64_t size)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+    memory_region_init_ram(mr, NULL, name, size, &error_fatal);
+    memory_region_add_subregion(get_system_memory(), base, mr);
+    return mr;
+}
+
+void pentax_init(MachineState *machine, const PentaxBody *body)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *sram, *mr;
+    DeviceState *dev, *sdhci;
+    DriveInfo *di;
+    SysBusDevice *busdev;
+    int n;
+
+    pentax_body = body;
+    /* Device windows (page-table "device" sections), lowest priority. */
+    static const struct {
+        const char *name; hwaddr base; uint64_t size; bool log, quiet;
+    } win[] = {
+        { "io-20",  0x20000000, 128 * MiB, true,  false },
+        { "io-2c",  0x2C000000,  64 * MiB, false, false },
+        { "io-31",  0x31000000,   1 * MiB, false, false },
+        { "io-32",  0x32000000,  32 * MiB, false, false },
+        { "io-36",  0x36000000,  48 * MiB, false, false },
+        { "io-3a",  0x3A000000,  32 * MiB, false, false },
+        { "io-3f",  0x3F000000,  16 * MiB, false, true  },
+        { "io-d0",  0xD0000000,   1 * MiB, true,  false },
+        { "io-f8",  0xF8000000,   2 * MiB, false, false }, /* MPCore, L2C */
+        { "io-ffe", 0xFFE00000,   2 * MiB, false, false }, /* IPCU on top */
+    };
+
+    if (pentax_mmio_log_path) {
+        pentax_mmio_log = fopen(pentax_mmio_log_path, "w");
+        if (!pentax_mmio_log) {
+            error_report("pentax: cannot open %s", pentax_mmio_log_path);
+            exit(1);
+        }
+    }
+    for (n = 0; n < ARRAY_SIZE(win); n++) {
+        PentaxWin *w = g_new0(PentaxWin, 1);
+
+        w->base = win[n].base;
+        w->mem = g_malloc0(win[n].size); /* host commits pages lazily */
+        w->log = win[n].log;
+        w->quiet = win[n].quiet;
+        if (w->base == 0x32000000) {
+            pentax_nand_win(w->mem);
+        }
+        if (w->base == 0x20000000) {
+            pentax_w20 = w->mem;
+        }
+        if (w->base == 0xD0000000) {
+            pentax_d0 = w->mem;
+            /*
+             * Power block wake latches (B FUN_40360654: 0xD0004004 bit8 =
+             * sw0 ... bit12 = rtc; FUN_4068874c "power monitor : sw0" is
+             * the main-switch power-on, sw0 = sw_main, live level
+             * 0xD0004008 bit0 in A FUN_4001fe44). Reset value: woken by
+             * the main switch. B clears the latches at 0x40360xxx
+             * (& 0xffffe0ff), which the register file keeps.
+             */
+            stl_le_p(w->mem + 0x4004, 0x100);
+        }
+        mr = g_new(MemoryRegion, 1);
+        memory_region_init_io(mr, NULL, &pentax_win_ops, w, win[n].name,
+                              win[n].size);
+        memory_region_add_subregion_overlap(sysmem, win[n].base, mr, -1000);
+    }
+
+    /*
+     * SD host controllers, SDHCI layout (verified: "SdHostControllerM7M.cpp"
+     * FUN_4028f944 sets clock ctrl 0x2C bit0, polls bit1, then present state
+     * 0x24 bit17). Card host 0x36000000 on GIC 0x60 (MediaDriverFactory
+     * FUN_4035f7b4 attaches its controller to 0x60, verified); the card is
+     * -drive if=sd,index=0 and also shows in the sub-MCU's SD1 detect bit.
+     * 0x37000000 is the WLAN SDIO host (likely; no card, IRQ unknown).
+     */
+    sdhci = sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0x36000000, NULL);
+    sysbus_create_simple(TYPE_SYSBUS_SDHCI, 0x37000000, NULL);
+
+    /* RAM. ponytail: all plain RAM, cache attributes ignored. */
+    sram = pentax_ram("sram", 0x01000000, 1 * MiB);
+    for (n = 1; n <= 2; n++) {
+        MemoryRegion *a = g_new(MemoryRegion, 1);
+        memory_region_init_alias(a, NULL,
+                                 n == 1 ? "sram-alias1" : "sram-alias2",
+                                 sram, 0, 1 * MiB);
+        memory_region_add_subregion(sysmem, 0x01000000 + n * MiB, a);
+    }
+    pentax_ram("nc-30", 0x30000000, 16 * MiB);
+    pentax_ram("nc-34", 0x34000000, 16 * MiB);
+    /* DDR: whole 0x40000000-0xBFFFFFFF range the page table maps (2 GB). */
+    pentax_ram("ddr", PENTAX_DDR_BASE, 2 * GiB);
+    pentax_ram("nc-c0", 0xC0000000, 256 * MiB);
+
+    /* CPUs */
+    for (n = 0; n < machine->smp.cpus; n++) {
+        Object *cpuobj = object_new(machine->cpu_type);
+
+        object_property_set_int(cpuobj, "reset-cbar", PENTAX_PERIPHBASE,
+                                &error_fatal);
+        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        qemu_register_reset(pentax_cpu_reset, CPU(cpuobj));
+    }
+
+    /*
+     * SCU +0, GIC CPU +0x100, gtimer +0x200, ptimer +0x600, wdt +0x620,
+     * dist +0x1000
+     */
+    dev = qdev_new(TYPE_A9MPCORE_PRIV);
+    qdev_prop_set_uint32(dev, "num-cpu", machine->smp.cpus);
+    /* firmware enables up to ID 220 */
+    qdev_prop_set_uint32(dev, "num-irq", 256);
+    busdev = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(busdev, &error_fatal);
+    sysbus_mmio_map(busdev, 0, PENTAX_PERIPHBASE);
+    for (n = 0; n < machine->smp.cpus; n++) {
+        DeviceState *cpudev = DEVICE(qemu_get_cpu(n));
+        sysbus_connect_irq(busdev, n, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(busdev, n + machine->smp.cpus,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+    }
+    pentax_gic = dev;
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, pentax_irq(0x60));
+    di = drive_get(IF_SD, 0, 0);
+    if (di) {
+        dev = qdev_new(TYPE_SD_CARD);
+        qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+        qdev_realize_and_unref(dev, qdev_get_child_bus(sdhci, "sd-bus"),
+                               &error_fatal);
+        pentax_mcu_sw[1] &= ~0x30;  /* SD1 present, not write-protected */
+    }
+    sysbus_create_simple("l2x0", PENTAX_PERIPHBASE + 0x2000, NULL);
+
+    pentax_soc_init();
+    pentax_io_init();
+    pentax_sensor_load();
+    if (pentax_nand_path) {
+        pentax_nand_load(pentax_nand_path);
+    }
+    pentax_display_init();
+    pentax_kbd_init();
+
+    if (!machine->firmware) {
+        error_report("pentax: pass the firmware image with -bios");
+        exit(1);
+    }
+    if (load_image_targphys(machine->firmware, PENTAX_DDR_BASE, 32 * MiB,
+                            &error_fatal) < 0) {
+        exit(1);
+    }
+}
+
+static char *pentax_get_log(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_mmio_log_path ? pentax_mmio_log_path : "");
+}
+
+static void pentax_set_log(Object *obj, const char *v, Error **errp)
+{
+    g_free(pentax_mmio_log_path);
+    pentax_mmio_log_path = *v ? g_strdup(v) : NULL;
+}
+
+static char *pentax_get_scene(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_scene_path ? pentax_scene_path : "");
+}
+
+static void pentax_set_scene(Object *obj, const char *v, Error **errp)
+{
+    g_free(pentax_scene_path);
+    pentax_scene_path = *v ? g_strdup(v) : NULL;
+}
+
+static char *pentax_get_sraw(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_sraw_path ? pentax_sraw_path : "");
+}
+
+static void pentax_set_sraw(Object *obj, const char *v, Error **errp)
+{
+    g_free(pentax_sraw_path);
+    pentax_sraw_path = *v ? g_strdup(v) : NULL;
+}
+
+static char *pentax_get_ev(Object *obj, Error **errp)
+{
+    return g_strdup_printf("%g", log2(pentax_ev_q12 / 4096.0));
+}
+
+static void pentax_set_ev(Object *obj, const char *v, Error **errp)
+{
+    char *end;
+    double ev = g_ascii_strtod(v, &end);
+
+    if (*end || !(ev >= -12 && ev <= 12)) {
+        error_setg(errp, "pentax: scene-ev must be a number in -12..12");
+        return;
+    }
+    pentax_ev_q12 = lrint(4096 * exp2(ev));
+}
+
+static char *pentax_get_rawexp(Object *obj, Error **errp)
+{
+    return g_strdup_printf("%g:%g:%g", pentax_sraw_t, pentax_sraw_iso,
+                           pentax_sraw_f);
+}
+
+/* T:ISO[:F], T in seconds or as 1/N */
+static void pentax_set_rawexp(Object *obj, const char *v, Error **errp)
+{
+    char *end;
+    double t = g_ascii_strtod(v, &end), iso = 0, f = 8;
+
+    if (*end == '/' && t == 1) {
+        t /= g_ascii_strtod(end + 1, &end);
+    }
+    if (*end == ':') {
+        iso = g_ascii_strtod(end + 1, &end);
+    }
+    if (*end == ':') {
+        f = g_ascii_strtod(end + 1, &end);
+    }
+    if (*end || !(t > 0 && t < 1e4) || !(iso >= 1 && iso < 1e7) ||
+        !(f >= 0.5 && f <= 128)) {
+        error_setg(errp, "pentax: sensor-raw-exposure must be T:ISO[:F], T "
+                   "in seconds or 1/N (e.g. 1/160:400:8)");
+        return;
+    }
+    pentax_sraw_t = t;
+    pentax_sraw_iso = iso;
+    pentax_sraw_f = f;
+}
+
+static char *pentax_get_nand(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_nand_path ? pentax_nand_path : "");
+}
+
+static void pentax_set_nand(Object *obj, const char *v, Error **errp)
+{
+    g_free(pentax_nand_path);
+    pentax_nand_path = *v ? g_strdup(v) : NULL;
+}
+
+static void pentax_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->max_cpus = 2;
+    mc->default_cpus = 2;
+    mc->min_cpus = 1;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
+    object_class_property_add_str(oc, "mmio-log", pentax_get_log,
+                                  pentax_set_log);
+    object_class_property_set_description(oc, "mmio-log",
+        "file receiving every write to the imaging-pipeline windows");
+    object_class_property_add_uint8_ptr(oc, "osd-top", &pentax_osd_top,
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "osd-top",
+        "LCD plane drawn on top: 1 = OSD1 (default), 0 = OSD0 (unverified)");
+    object_class_property_add_uint8_ptr(oc, "honor-force",
+                                        &pentax_honor_force,
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "honor-force",
+        "1 = blank the LCD while 0x200C5410 bit 0 (forced black) is set");
+    object_class_property_add_str(oc, "sensor-image", pentax_get_scene,
+                                  pentax_set_scene);
+    object_class_property_set_description(oc, "sensor-image",
+        "JPEG shown as the image sensor's picture "
+        "(default: moving colour bars)");
+    object_class_property_add_str(oc, "sensor-raw", pentax_get_sraw,
+                                  pentax_set_sraw);
+    object_class_property_set_description(oc, "sensor-raw",
+        "Bayer frame the still readout writes: u16 LE samples, row-major, "
+        "the body's full stored raw size from a DNG (K-1 II 7392x4950, "
+        "KP 6112x4060)");
+    object_class_property_add_str(oc, "sensor-raw-exposure", pentax_get_rawexp,
+                                  pentax_set_rawexp);
+    object_class_property_set_description(oc, "sensor-raw-exposure",
+        "the sensor-raw frame's own exposure T:ISO[:F] (its DNG ExposureTime, "
+        "ISO and FNumber, e.g. 1/160:400:8; default 1/125:100:8): the frame "
+        "is scaled by the programmed exposure over this");
+    object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
+                                  pentax_set_ev);
+    object_class_property_set_description(oc, "scene-ev",
+        "scene brightness in EV (default 0) for the LV picture and the AE "
+        "statistics; settable at run time (qom-set /machine scene-ev 2)");
+    object_class_property_add_str(oc, "nand-image", pentax_get_nand,
+                                  pentax_set_nand);
+    object_class_property_set_description(oc, "nand-image",
+        "raw NAND pages (2048 + 64 bytes, from block 0) the chip answers"
+        " with; programs and erases are written back to it (default: no chip)");
+}
+
+/* The abstract parent of every body's machine type (k1ii.c, kp.c). */
+static const TypeInfo pentax_common_type = {
+    .name = TYPE_PENTAX_MACHINE,
+    .parent = TYPE_MACHINE,
+    .abstract = true,
+    .class_init = pentax_class_init,
+    .interfaces = arm_machine_interfaces,
+};
+
+static void pentax_register_types(void)
+{
+    type_register_static(&pentax_common_type);
+}
+type_init(pentax_register_types)

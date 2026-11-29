@@ -1,0 +1,580 @@
+/*
+ * PENTAX core: body sub-MCU link, EXIU, GPIO inputs, A's DPU IO expander,
+ * host keyboard -> body buttons and dials.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/cpu.h"
+#include "pentax.h"
+
+/* ---- body sub-MCU ("cpu") -----------------------------------------------
+ * A separate always-on MCU (its firmware is the 128 KB block at 0x7E0200 of
+ * the update file) talks to image B only: CpuHandshakeService (GPIO
+ * request/ack) and CpuCommunication (MFS ch2 CSIO + two handshake GPIOs;
+ * strings m_pcPortMshs/m_pcExtIntPortSshs exist only in B). It owns the card
+ * door, SD detect and a few switches, and pushes them as CpuInformation.
+ *
+ * Pins (GPIO PDR = 0xD0002000 + 4 * port), found by dumping the DDIM port
+ * objects (+0x10 PDR ptr, +0x24 mask) at FUN_406712fc / FUN_406712d0 /
+ * FUN_40671328 / FUN_40671344 (verified):
+ *  Mtos 0xD000202C bit6 B out, CpuHandshakeService +0x1c (set at 0x40369e54)
+ *  Stom 0xD0002018 bit3 B in,  CpuHandshakeService +0x24 (poll 0x40369e24)
+ *  Mshs 0xD000202C bit5 B out, CpuCommunication +0x1c (0x40292788/0x40292c24)
+ *  Sshs 0xD000203C bit0 B in,  CpuCommunication +0x20 = EXIU ch 0x11, GIC
+ *       0xBD (poll 0x4029244c; vtbl 0x40292174 / FUN_402f39b8 on IRQ 0xBD)
+ *  SRIC chip select 0xD000201C bit6, active low (FUN_4026608c drops it
+ *       around SRIC frames): the shake-reduction IC shares MFS ch2 (Sio 0xF6,
+ *       FUN_40291edc / FUN_40265518), so the MCU drives MISO only while it
+ *       is high.
+ * Handshake (FUN_40369e60): Mtos high, wait <= 200 ms for Stom high
+ * (FUN_40369de4), Mtos low, wait for Stom low (FUN_40369d68): Stom echoes
+ * Mtos (verified to give "cpu handshake result : 0").
+ * Frames (block mode, size 16 = DAT_40a529d8[1]; FUN_402926f0): B fills the
+ * FIFO, sets RIE, Mshs high, waits for RX done (IRQ 0xA6), checks
+ * [cmd][seg][13 data][8-bit sum of bytes 0-14] (FUN_402925b4/FUN_4029256c),
+ * waits Sshs low (FUN_40292410), later drops Mshs (FUN_40292c0c). RX is full
+ * duplex: every transfer returns one MCU frame, reassembled by FUN_4025c900
+ * with per-cmd lengths from 0x40a52a5a.. and dispatched by cmd.
+ * The MCU asks to be polled with Sshs high while Mshs is low: EXIU rising
+ * edge -> FUN_4046e7ac (CpuSendMessageService, needs Sshs high) -> event 1
+ * -> FUN_403ab320 sends a cmd-0 frame that clocks the MCU frame out.
+ * Startup (FUN_40253f08): after the handshake B waits 100 ms each for
+ * CpuInformation types 4/2/1 (events 0xa0005/0xa0003/0xa0002, FUN_40253d90)
+ * without requesting them (no TX in that window, verified), so the MCU
+ * pushes them when the handshake ends. Requests (FUN_4032c0e4, table
+ * 0x40a52d9c) are cmd-only frames answered with the same cmd.
+ * ponytail: instant MCU; byte mode (block size 1, FUN_402926f0 first branch)
+ * and B's other commands (0x01/0x05/0x06/...) are not answered.
+ */
+#define PENTAX_MCU_Q 32
+static struct {
+    uint8_t q[PENTAX_MCU_Q][16];      /* frames waiting to be clocked out */
+    unsigned qh, qn, pos;
+    uint8_t rx[16];                 /* frame being received from B */
+    bool sshs;
+} pentax_mcu;
+
+/* EXIU 0xFFF6F000 (B ExternalInterruptDriver.cpp, 0x402c1a44..0x402c1cc4):
+ * +0 EIMASK (1 = masked), +8 EIREQSTA, +0xC EIRAWREQSTA, +0x10 EIREQCLR
+ * (write 1 clears; B ORs the read value in, so it reads 0), +0x14 EILVL
+ * (1 = high/rising), +0x18 EIEDG (1 = edge). ch n -> GIC 0xAC + n (n < 20),
+ * 0xD0 + n - 20. Reset: all masked (likely; B and A only ever clear the
+ * bits they use, 0x402c1bcc / 0x40017934). ponytail: only ch 0x11 (Sshs)
+ * and ch 30 (pulsed, below) have a wire. */
+#define PENTAX_EXIU_SSHS 0x11
+/*
+ * ch 30 (GIC 0xDA) is the sensor-side "process done" line, pulsed at each
+ * LV frame end on the bodies that wait for it (PentaxBody.lv_exiu_pulse).
+ */
+#define PENTAX_EXIU_PPU 30
+static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
+
+static void pentax_exiu_update(void)
+{
+    qemu_set_irq(pentax_irq(0xAC + PENTAX_EXIU_SSHS),
+                 (pentax_exiu_raw & ~pentax_exiu[0]) >> PENTAX_EXIU_SSHS & 1);
+    qemu_set_irq(pentax_irq(0xD0 + PENTAX_EXIU_PPU - 20),
+                 (pentax_exiu_raw & ~pentax_exiu[0]) >> PENTAX_EXIU_PPU & 1);
+}
+
+void pentax_exiu_ppu_pulse(void)
+{
+    pentax_exiu_raw |= 1u << PENTAX_EXIU_PPU;
+    pentax_exiu_update();
+}
+
+static void pentax_exiu_input(bool old, bool new)
+{
+    uint32_t b = 1u << PENTAX_EXIU_SSHS;
+    bool hi = pentax_exiu[0x14 / 4] & b;
+
+    if (pentax_exiu[0x18 / 4] & b ? old != new && new == hi : new == hi) {
+        pentax_exiu_raw |= b;
+    }
+    pentax_exiu_update();
+}
+
+static uint64_t pentax_exiu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (addr) {
+    case 0x08:
+        return pentax_exiu_raw & ~pentax_exiu[0];
+    case 0x0C:
+        return pentax_exiu_raw;
+    case 0x10:
+        return 0;
+    }
+    return pentax_exiu[addr / 4];
+}
+
+static void pentax_exiu_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    if (addr == 0x10) {
+        pentax_exiu_raw &= ~val;
+        if (!(pentax_exiu[0x18 / 4] >> PENTAX_EXIU_SSHS & 1)) {
+            /* level re-arms */
+            pentax_exiu_input(pentax_mcu.sshs, pentax_mcu.sshs);
+        }
+    } else if (addr != 0x08 && addr != 0x0C) {
+        pentax_exiu[addr / 4] = val;
+    }
+    pentax_exiu_update();
+}
+
+static const MemoryRegionOps pentax_exiu_ops = {
+    .read = pentax_exiu_read,
+    .write = pentax_exiu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static void pentax_mcu_sshs(bool v)
+{
+    bool old = pentax_mcu.sshs;
+
+    pentax_mcu.sshs = v;
+    pentax_exiu_input(old, v);
+}
+
+static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
+{
+    unsigned seg, i;
+
+    for (seg = 0; seg == 0 || seg * 13 < len; seg++) {
+        uint8_t *f;
+
+        if (pentax_mcu.qn == PENTAX_MCU_Q) {
+            return;
+        }
+        f = pentax_mcu.q[(pentax_mcu.qh + pentax_mcu.qn++) % PENTAX_MCU_Q];
+        memset(f, 0, 16);
+        f[0] = cmd;
+        f[1] = seg;
+        for (i = 0; i < 13 && seg * 13 + i < len; i++) {
+            f[2 + i] = d[seg * 13 + i];
+        }
+        for (i = 0; i < 15; i++) {
+            f[15] += f[i];
+        }
+    }
+}
+
+/*
+ * CpuInformation replies; lengths from the request/reply table 0x40a52dbc
+ * (= RX length table 0x40a52a8a/0x40a52a9a).
+ *  0x41 CpuSwitchInformation, 4 bytes, items @0x40a52e0c (active low):
+ *       byte0 bit7 = card door (id 6; B FUN_40688708 IsCardDoorOpen = 0;
+ *       echoed via 0x416022C0 (FUN_405f710c) and A FUN_400bf2dc into
+ *       SwitchInfo byte 12 = sw_door 0x32, which FUN_406d8b1c turns into
+ *       TriggerShutDown(3) at 0x404b4914 when 0); other bits = released.
+ *       byte1 bits 4/6 = SD1/SD2 detect (ids 10/12, FUN_40253e7c sends
+ *       !id as 0xE2/0xE3 card-detect): 1 = no card. Bits 5/7 = SD1/SD2
+ *       write-protect (ids 11/13, sent as-is): 1 = locked (verified: with
+ *       bit 5 set the status screen showed the card with a key and 0
+ *       shots). pentax_init clears bits 4 and 5 when -drive if=sd gives a
+ *       card (QEMU refuses read-only SD drives). Slot 1 only; SD2 stays
+ *       empty. ponytail: one SDHCI, SdBusSwitch not modelled; a second
+ *       host or a bus-switch model when slot 2 matters.
+ *       byte1 bits 0/2/3 = A's power ids 0x3ec/0x3ea/0x3eb (A FUN_400976b4
+ *       reads them from the 0x416022C0 echo). A FUN_4008ed70 selects power
+ *       source 4 when 0x3ec == 0 and 2/3 (battery, needs the battery ADC;
+ *       an all-released byte gave "ChangePowerSource 2", "BatteryNG!!!!!!",
+ *       TriggerShutDown(2) at 0x404b4568) otherwise: bit0 = 0 = DC input
+ *       plugged (likely: source 4 is also what A picks at 1591 ms before
+ *       any MCU data, "StartUpBc :BattInfo 0,1 F4,11"); bits 2/3 = 1 = no
+ *       body/grip battery (likely).
+ *       byte2 = dial delta (A stores it negated), byte3 = 0.
+ *  0x58 PowerOn, 2 bytes, items @0x40a52e8c: all 0 = power on factor 0,
+ *       dsp off factor 0, no SD valid, no interval (likely: cold start).
+ *  0x4E Version (11), 0x40 State (3), 0x47 aperture (4), 0x51/0x5E/0x5F
+ *       debug/GPS (39/39/26): zeros (only displayed: DebugService
+ *       FUN_4050fd7c "CPU VER", PTP FUN_408c61a8) - speculative content.
+ * Which commands are answered and with how many bytes is per body
+ * (PentaxBody.mcu; the K-1 II lengths are the ones above).
+ */
+uint8_t pentax_mcu_sw[5] = { 0xFF, 0xFE, 0x00, 0x00, 0x00 };
+
+static void pentax_mcu_info(uint8_t cmd)
+{
+    static const uint8_t zero[39];
+    const PentaxMcuReply *tab = pentax_body->mcu;
+    int i;
+
+    for (i = 0; i < pentax_body->nmcu; i++) {
+        if (tab[i].cmd == cmd) {
+            pentax_mcu_send(cmd, cmd == 0x41 ? pentax_mcu_sw : zero,
+                            tab[i].len);
+        }
+    }
+}
+
+/* One CSIO byte on MFS ch2 while the SRIC is deselected. */
+uint8_t pentax_mcu_xfer(uint8_t out)
+{
+    unsigned p = pentax_mcu.pos;
+    uint8_t in = 0;
+
+    if (p < 16) {
+        pentax_mcu.rx[p] = out;
+        if (pentax_mcu.qn) {
+            in = pentax_mcu.q[pentax_mcu.qh][p];
+        }
+        pentax_mcu.pos++;
+    }
+    return in;
+}
+
+/*
+ * MCU drives MISO while the SRIC chip select is high; on some bodies the
+ * line counts as high until B first drives it high
+ * (PentaxBody.sric_cs_pullup).
+ */
+static bool pentax_sric_cs_seen;
+
+bool pentax_mcu_selected(void)
+{
+    return pentax_d0 && (PENTAX_GPIO(0xD000201C) & 0x40 ||
+                         (pentax_body->sric_cs_pullup &&
+                          !pentax_sric_cs_seen));
+}
+
+/* B's GPIO outputs changed: old/new = 0xD000202C before/after the write. */
+static int64_t pentax_ap_t;           /* aperture ack start (0xD0002038 b7) */
+static CPUState *pentax_ap_cpu;       /* the core that asked (B) */
+
+static void pentax_ap_start(void)
+{
+    pentax_ap_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    pentax_ap_cpu = current_cpu;
+}
+
+static void pentax_mcu_gpio(uint32_t old, uint32_t new)
+{
+    if ((old & ~new) & 0x40) {          /* Mtos fell: handshake done */
+        pentax_mcu_info(0x58);
+        pentax_mcu_info(0x4E);
+        pentax_mcu_info(0x41);
+    }
+    if ((~old & new) & 0x20) {          /* Mshs rose: busy with a frame */
+        pentax_mcu_sshs(false);
+    }
+    if ((old & ~new) & 0x20) {          /* Mshs fell: frame done */
+        if (pentax_mcu.pos == 16) {
+            if (pentax_mcu.qn) {
+                pentax_mcu.qh = (pentax_mcu.qh + 1) % PENTAX_MCU_Q;
+                pentax_mcu.qn--;
+            }
+            pentax_mcu_info(pentax_mcu.rx[0]);
+            if (pentax_mcu.rx[0] == 0x07) {
+                /*
+                 * Aperture command 7 also starts the 0xD0002038 b7 ack.
+                 * In LV the drive leaves its request line (0xD000202C
+                 * b7) high, so from the second drive on the ack saw no
+                 * edge. KP: FUN_40358cb0 raises port 0x7e only when it
+                 * is low and nothing clears it (the clear FUN_40358e00
+                 * runs only with +0xaf set): "LiveviewApertureControl
+                 * Error 2" and blank exposure values. K-1 II (once LV
+                 * runs its AE, stats/impl): FUN_4057fb8c's second drive
+                 * (cmd 07 00 12 02) waited forever, so no 0x0040000b ->
+                 * 0x0401000d, the LV 3A hold (LiveViewService+0xEAC4)
+                 * never cleared and LV could not be left.
+                 */
+                pentax_ap_start();
+            }
+        }
+        pentax_mcu.pos = 0;
+    }
+    if (!(new & 0x20)) {
+        pentax_mcu_sshs(pentax_mcu.qn != 0);  /* poll me */
+    }
+}
+
+/*
+ * Shutter/AF levels the host keyboard drives (pentax_kbd_event), 1 = released.
+ * Power block 0xD0004008 (B FUN_4036080c: bit4..0 = ids 0..4; A FUN_4001fe44
+ * reads bit0 as sw_main, bit1 as sw_sws half-press), active-low: main on.
+ * A SwitchService reads SwR at GPIO 0xD0002000 bit5 and AF start at
+ * 0xD0002034 bit1 (FUN_400149ec, active-low; RAM-like 0 read as pressed).
+ * Host Q toggles the main switch (bit 0): off runs the firmware shutdown,
+ * which saves settings to NAND. ponytail: no power-on after it (quit and
+ * boot again); the other power-block bits stay released.
+ */
+static uint8_t pentax_pwr = 0x1E;
+static uint8_t pentax_gpkeys = 3;     /* bit0 SwR, bit1 AF start */
+
+static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
+{
+    uint32_t p0b = PENTAX_GPIO(0xD000202C);
+
+    if (pa == 0xD0002000) {
+        word = (word & ~0x20u) | (pentax_gpkeys & 1 ? 0x20 : 0);  /* SwR */
+    } else if (pa == 0xD0002034) {
+        word = (word & ~2u) | (pentax_gpkeys & 2);             /* AF start */
+    } else if (pa == 0xD0002018) {
+        word = (word & ~8u) | (p0b & 0x40 ? 8 : 0);         /* Stom */
+    } else if (pa == 0xD000203C) {
+        word = (word & ~1u) | pentax_mcu.sshs;                 /* Sshs */
+    } else if (pa == 0xD0002044) {
+        /*
+         * A FUN_4003fcc4 @0x4003fce8: bit 2 set = M100 SP pull-up missing
+         * ("M100 No Connect"), so A starts its forced 1 ms timer and hands
+         * the AF block to B (FUN_40037874); else LV's AF lock FUN_4024cb44
+         * spins. ponytail: M100 reported absent, MF only; model the M100
+         * TINT echo (FUN_4007cb04) for phase AF.
+         */
+        word |= 4;
+    } else if (pa == 0xD0002028) {
+        /*
+         * SRIC / sensor ready (m_pcPortSric, port id 0x76), else asserts at
+         * LiveViewService.cpp:3208 / CaptureBayerService.cpp:2109.
+         * ponytail: constant ready; follow a sensor-streaming state if
+         * capture timing ever depends on it.
+         */
+        word |= 0x80;
+    } else if (pa == 0xD0002038) {
+        /*
+         * Aperture drive ack: FUN_4057fb8c sets 0xD000202C b7, then waits
+         * (no timeout, 1 ms polls) for this bit high, then low
+         * (0x4057fbe8-0x4057fc18). High from the request until the first
+         * read at least 2 ms later by the core that wrote the request, so a
+         * late poll cannot miss the pulse. Other readers see it but do not
+         * end it: A's DPU chip-select RMW of this port (FUN_400149c4, key
+         * scan) used to, while B's 1 ms poll slept 15 ms under host load,
+         * and B then polled at 0x4057fbf8 forever (K-1 II LV freeze, ~5%
+         * of LV sessions, k1hang/lv).
+         * ponytail: the sub-MCU acks every aperture drive; no aperture
+         * position. Upgrade with the sub-MCU command model.
+         */
+        word &= ~0x80u;
+        if (pentax_ap_t) {
+            word |= 0x80;
+            if (current_cpu == pentax_ap_cpu &&
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - pentax_ap_t >=
+                2 * SCALE_MS) {
+                pentax_ap_t = 0;
+            }
+        }
+    }
+    return word;
+}
+
+/* ---- A's "DPU" power/IO expander on MFS ch1 CSIO, CS = GPIO 0xD0002038 bit2
+ * (DPU object +0x5c, dumped at 0x4000bd9c). A DpuDriver.cpp: GetReg
+ * FUN_4000c0b8 sends [reg] then a dummy byte and keeps the reply (0x4000c118);
+ * SetReg FUN_4000c154 sends [reg | 0x80][val]. Regs 0..0x1B.
+ *  reg 0: key-matrix columns of the row selected in reg 7 bits 2-5
+ *         (FUN_400bf3c4 / FUN_400bf564), active-low -> switch bitmap bytes 0-2
+ *         (ok/left/right/up/down/info/live, afareasel/afmode/raw/afmdsel/lock/
+ *         movie, md/erase) in A's key scan FUN_400be97c.
+ *  reg 1: active-low levels, bit6 -> byte4 bit4 = sw_usb (USB cable; 0 made
+ *         B pick StartupMode USB), bit5 sw_green, bits 0-4 sw_iso/xvavset/
+ *         aelock/0x14/preview (FUN_400be97c).
+ *  Rows are one-hot active-high in reg 7 bits 2-5 (FUN_400bf3c4 re-reads reg 7,
+ *  so every other register reads back what was written).
+ * Reset state: PentaxBody.keys_idle (all keys released), no USB cable;
+ * pentax_kbd_event drives them.
+ */
+static unsigned pentax_dpu_pos;
+static uint8_t pentax_dpu_cmd, pentax_dpu_regs[0x20];
+static uint8_t pentax_keys[4], pentax_reg1 = 0xFF;
+
+uint8_t pentax_dpu_xfer(uint8_t out)
+{
+    unsigned r = pentax_dpu_cmd & 0x1f;
+
+    if (pentax_dpu_pos++ == 0) {
+        pentax_dpu_cmd = out;
+        return 0;
+    }
+    if (pentax_dpu_cmd & 0x80) {
+        pentax_dpu_regs[r] = out;
+        return 0;
+    }
+    if (r == 0) {
+        unsigned row = (pentax_dpu_regs[7] >> 2) & 0xF;
+
+        return row ? pentax_keys[ctz32(row)] : 0xFF;
+    }
+    return r == 1 ? pentax_reg1 : pentax_dpu_regs[r];
+}
+
+/* ---- Host keyboard -> camera inputs ---------------------------------------
+ * Row/bit ids from A's key scan FUN_400be97c and location table 0x40A51D44.
+ * E-dials: A reads the UDC counts 0x2C014040 (front) / 0x2C014080 (rear)
+ * (FUN_4001d5e0, low 16 bits, 2 counts per detent, FUN_400bfc60) and, when
+ * non-zero, writes reload +4 = 0 and CCR +0x14 bit6 (FUN_400c21c4); either
+ * clears the count here. +2 on the front channel gives fd = -1.
+ * Keys are level-only (no repeat: B's GUI makes repeat/long press); hold
+ * >= 150 ms, A scans about every 42 ms. Playback (sw_disp 0x2f) is a
+ * sub-MCU switch: CpuSwitch byte 0 bit 2 (location table 0x40A51D44:
+ * SwitchInfo byte 12 mask 0x04, via B FUN_405f710c and A FUN_400bf2dc);
+ * each change pushes a 0x41 frame. Not wired: the other sub-MCU switches
+ * (light, GPS).
+ */
+static int16_t pentax_udc[2];
+
+/*
+ * Keys every body shares; PentaxBody.keys adds the body's own (DPU rows,
+ * reg 1 bits) and PentaxBody.dials its rotary dials. No qcode appears in
+ * both tables with the same byte.
+ * S (half press) and Space (full press: half + SwR) use the same wires
+ * on both bodies (KP: traced into A's bitmap, byte 5; the capture runs).
+ */
+static const PentaxKey pentax_kmap[] = {
+    { Q_KEY_CODE_RET,         PK_ROW0,   0x01 },    /* OK */
+    { Q_KEY_CODE_E,           PK_REG1,   0x08 },    /* EV (xvavset) */
+    { Q_KEY_CODE_G,           PK_REG1,   0x20 },    /* green */
+    { Q_KEY_CODE_S,           PK_PWR,    0x02 },    /* shutter half */
+    /* ponytail: S and Space share the half bit; releasing either releases it */
+    { Q_KEY_CODE_SPC,         PK_PWR,    0x02 },    /* full = half + SwR */
+    { Q_KEY_CODE_SPC,         PK_GP,     0x01 },
+    { Q_KEY_CODE_A,           PK_GP,     0x02 },    /* AF button */
+    { Q_KEY_CODE_P,           PK_MCUSW0, 0x04 },    /* Playback */
+    { Q_KEY_CODE_Q,           PK_PWR,    0x01, true },  /* main sw */
+};
+
+static uint8_t pentax_dial_pos[4];
+
+static void pentax_key(const PentaxKey *k, int q, bool down)
+{
+    uint8_t *const dst[] = {
+        [PK_ROW0] = &pentax_keys[0], [PK_ROW1] = &pentax_keys[1],
+        [PK_ROW2] = &pentax_keys[2], [PK_ROW3] = &pentax_keys[3],
+        [PK_REG1] = &pentax_reg1, [PK_PWR] = &pentax_pwr,
+        [PK_GP] = &pentax_gpkeys, [PK_MCUSW0] = &pentax_mcu_sw[0],
+    };
+    uint8_t *p = dst[k->dst];
+
+    if (k->qcode != q) {
+        return;
+    }
+    if (k->toggle) {
+        *p ^= down ? 0 : k->mask;
+    } else {
+        *p = down ? *p & ~k->mask : *p | k->mask;
+    }
+}
+
+/* Step or set dial n on a key-down; false if q is not one of its keys. */
+static bool pentax_dial(int n, int q, int dig)
+{
+    const PentaxDial *d = &pentax_body->dials[n];
+    uint8_t *pos = &pentax_dial_pos[n], *row = &pentax_keys[d->row];
+
+    if (d->dec ? q != d->inc && q != d->dec : dig < 0) {
+        return false;
+    }
+    *pos = d->dec ? (*pos + (q == d->inc ? 1 : d->n - 1)) % d->n : dig;
+    *row = (*row & ~d->mask) | d->codes[*pos] << d->shift;
+    return true;
+}
+
+static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
+                             InputEvent *evt)
+{
+    int q = qemu_input_key_value_to_qcode(evt->u.key.data->key);
+    bool down = evt->u.key.data->down;
+    int i, dig = q == Q_KEY_CODE_0 ? 0 :
+                 q >= Q_KEY_CODE_1 && q <= Q_KEY_CODE_9 ? q - Q_KEY_CODE_1 + 1
+                                                        : -1;
+
+    for (i = 0; i < ARRAY_SIZE(pentax_kmap); i++) {
+        pentax_key(&pentax_kmap[i], q, down);
+    }
+    for (i = 0; i < pentax_body->nkeys; i++) {
+        pentax_key(&pentax_body->keys[i], q, down);
+    }
+    if (q == Q_KEY_CODE_P) {    /* sub-MCU switch: push a CpuSwitch frame */
+        pentax_mcu_info(0x41);
+        if (!(PENTAX_GPIO(0xD000202C) & 0x20)) {
+            pentax_mcu_sshs(true);                /* poll me */
+        }
+    }
+    if (!down) {
+        return;
+    }
+    if (q == Q_KEY_CODE_BRACKET_LEFT || q == Q_KEY_CODE_BRACKET_RIGHT) {
+        pentax_udc[0] += q == Q_KEY_CODE_BRACKET_LEFT ? 2 : -2; /* fd -1/+1 */
+    } else if (q == Q_KEY_CODE_COMMA || q == Q_KEY_CODE_DOT) {
+        pentax_udc[1] += q == Q_KEY_CODE_COMMA ? 2 : -2;        /* rd -1/+1 */
+    } else {
+        i = 0;
+        while (i < pentax_body->ndials && !pentax_dial(i, q, dig)) {
+            i++;
+        }
+    }
+}
+
+static const QemuInputHandler pentax_kbd = {
+    .name  = "pentax buttons",
+    .mask  = INPUT_EVENT_MASK_KEY,
+    .event = pentax_kbd_event,
+};
+
+/* Register-file window hooks (machine.c). */
+uint32_t pentax_io_rd(PentaxWin *w, hwaddr pa, unsigned size, uint32_t val)
+{
+    if (pa == 0x2C014040 || pa == 0x2C014080) {
+        val = (uint16_t)pentax_udc[pa == 0x2C014080];
+    }
+    if (pa == 0xD0004008) {
+        val = pentax_pwr;
+    }
+    if (pa >= 0xD0002000 && pa < 0xD0002100) {
+        hwaddr al = pa & ~3ULL;
+        uint32_t word = pentax_gpio_in(al, ldl_le_p(w->mem + (al - w->base)));
+
+        val = extract32(word, 8 * (pa & 3), MIN(size * 8, 32 - 8 * (pa & 3)));
+    }
+    return val;
+}
+
+/* p0b, cs0: GPIO 0xD000202C, 0xD0002038 before the write */
+void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
+{
+    if (pa == 0x2C014044 || pa == 0x2C014084 ||
+        ((pa == 0x2C014054 || pa == 0x2C014094) && (val & 0x40))) {
+        pentax_udc[pa >= 0x2C014080] = 0;   /* UDC reload / count clear */
+    }
+    if ((pa & ~3ULL) == 0xD0002038 &&
+        ((cs0 ^ PENTAX_GPIO(0xD0002038)) & 0x04)) {
+        pentax_dpu_pos = 0;             /* DPU chip select edge */
+    }
+    if ((pa & ~3ULL) == 0xD000201C && (PENTAX_GPIO(0xD000201C) & 0x40)) {
+        pentax_sric_cs_seen = true;
+    }
+    if ((pa & ~3ULL) == 0xD000202C) {
+        if (~p0b & PENTAX_GPIO(0xD000202C) & 0x80) {
+            pentax_ap_start();
+        }
+        pentax_mcu_gpio(p0b, PENTAX_GPIO(0xD000202C));
+    }
+}
+
+void pentax_io_init(void)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+    int i;
+
+    assert(pentax_body->ndials <= ARRAY_SIZE(pentax_dial_pos));
+    for (i = 0; i < pentax_body->nmcu; i++) {
+        assert(pentax_body->mcu[i].len <= (pentax_body->mcu[i].cmd == 0x41 ?
+               sizeof(pentax_mcu_sw) : 39));
+    }
+    memcpy(pentax_keys, pentax_body->keys_idle, sizeof(pentax_keys));
+    for (i = 0; i < pentax_body->ndials; i++) {
+        pentax_dial_pos[i] = pentax_body->dials[i].start;
+    }
+    memory_region_init_io(mr, NULL, &pentax_exiu_ops, NULL, "k1ii-exiu", 0x20);
+    memory_region_add_subregion(get_system_memory(), 0xFFF6F000, mr);
+}
+
+void pentax_kbd_init(void)
+{
+    qemu_input_handler_activate(qemu_input_handler_register(NULL,
+                                                            &pentax_kbd));
+}

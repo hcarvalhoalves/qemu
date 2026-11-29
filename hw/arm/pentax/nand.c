@@ -1,0 +1,393 @@
+/*
+ * PENTAX core: Denali NAND controller and chip, DMA channel 0.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "qemu/cutils.h"
+#include "pentax.h"
+
+/* ---- Denali NAND controller 0x32000000 (data) / 0x32800000 (regs) -------
+ * Without nand-image= the chip is modelled as never answering: every
+ * command-DMA descriptor completes at once with INTR TIME_OUT, which the
+ * firmware already maps to the error it got after its own 30 ms timeouts.
+ * With nand-image=FILE the chip answers (see "NAND chip" below).
+ * B FUN_40549710 (CDMA mode, DAT_41211e09 == 0): ping-pong descriptors at
+ * 0x30004A00/0x30004C00, waits <= 30 ms for status +0x20 bit15 of the slot
+ * it reuses (FUN_4054ac38 presets both), builds the descriptor (+0 next,
+ * +8 flash ptr, +0x10 cmd 0x2000 read / 0x2100 write, +0x18 mem ptr, +0x20
+ * status = 0), then MAP10 writes 0x32000000 = 0x08000000 with data
+ * 0x32000010 = 0x80, = descriptor, = 0 (go), and waits for event flags
+ * 0x20008 from the ISR: bit 3 = INTR_STATUS0 TIME_OUT -> -6, 0x20000 =
+ * 0x32800720 bit1 (CDMA descriptor done). ISR FUN_4054bc30 on GIC 0x66
+ * (FUN_4025bb74, verified) reads 0x32800410/0x32800720/0x328007c0 and
+ * writes the value back (W1C). Enables: 0x32800420 (INTR_EN0 = 0x6ffd),
+ * 0x32800730 (0x7f). Measured before: 477 calls x 30 ms = ~14.3 s of boot.
+ * Plain MAP10 DMA (FUN_405499fc) writes data = cmd | 0x2000, mem ptr, 0 and
+ * waits for 0x80c (DMA_CMD_COMP / TIME_OUT / UNSUP_CMD) without a usable
+ * timeout (it hung once the geometry was valid), same TIME_OUT answer.
+ * INTR_STATUS0 bit13 (RST_COMP) always reads 1 for the reset poll
+ * FUN_4054955c; it never interrupts.
+ * Geometry: B FUN_4054a9c0 reads what the controller auto-detected at reset
+ * (PAGES_PER_BLOCK +0x150 must be 32..256, DEVICE_MAIN_AREA_SIZE +0x170,
+ * DEVICE_SPARE_AREA_SIZE +0x180; all 0 gave -8, FUN_4054ac38 then skipped
+ * the CDMA setup and every access cost the 30 ms timeout). Values are a
+ * generic 2 KiB-page SLC part, 64 pages/block, 2048 + 64 bytes
+ * (PAGES_PER_BLOCK must be exactly 0x20/0x40/0x80/0x100, FUN_4054a9c0).
+ * No dump exists; two firmware facts point to this size: FUN_4025bd00
+ * reads block 0 page 0 (a whole page, FUN_4054c088) into a 0x808-byte
+ * stack buffer, and the mount's last-page bad-block check is page 0x3F
+ * (0x41211E12). An 8 KiB page overflows that buffer once a chip answers.
+ * Without an image: ponytail: fail-fast stand-in for a missing chip, not a
+ * device model: no data, no chain walk, and RST_COMP stays a constant 1.
+ * It cuts B's boot from ~14 s to ~0.15 s, which also shifts the A/B
+ * start-up race (A's WaitDspCoreRootFactoryStarted flips between done and
+ * timeout with run speed).
+ *
+ * NAND chip (nand-image=FILE): 1024 blocks x 64 pages x (2048 + 64).
+ * FILE is raw pages from block 0 (main then spare, 2112 bytes a page);
+ * blocks past its end are erased (all 0xFF). Commands served:
+ * - MAP10 0x41 / 0x42 / 0x43: transfer mode spare / main / main+spare
+ *   (FUN_405496b4, address 0x08000000).
+ * - MAP10 erase, data 1 at the block address (FUN_4054a46c): INTR 0x100.
+ * - plain MAP10 DMA (FUN_405499fc: 0x2000 | rw << 8 | pages, mem, 0) in
+ *   the current mode: INTR 0x4 (DMA_CMD_COMP). The FTL uses it for spare
+ *   reads and bad-block marks (FUN_4054dc80 / FUN_4054dd24, mode 0x41).
+ * - CDMA descriptor (FUN_40549710): +8 flash ptr (block << 6 | page |
+ *   0x08000000), +0x10 type 0x2000 | rw << 8 | pages, +0x18 main data,
+ *   +0x38 metadata, 8 bytes a page. Status +0x20 = 0x8000, 0x720 bit 1.
+ * The metadata is what the FTL tags a block with (FUN_4054a0f8 writes the
+ * logical block number big-endian in page 0's first two bytes; mount
+ * FUN_4054a884 / FUN_4054a6fc reads it back). It is kept in the spare at
+ * +0x2C, the offset the driver derives after its bad-block bytes
+ * (geometry 0x412A25DC, after BBM +0x2A/+0x2B, which must stay 0xFF).
+ * ponytail: no ECC (data comes back exact, status always "no error"), no
+ * timing, only the first descriptor of a chain, one mode for all banks,
+ * program copies instead of ANDing. FILE holds every byte inverted (XOR
+ * 0xFF), so erased flash is zeros on disk and can stay a sparse hole: at
+ * load FILE is extended to the whole chip (138 MB apparent) with
+ * ftruncate, and an erase punches the block out again (blocks are 33 x
+ * 4 KiB, so they align). Every program and erase is written through at
+ * once (pwrite, no fsync), so settings survive a kill. A read-only FILE
+ * keeps writes in RAM (lost at exit), with a warning. Blocks
+ * out of range (the FTL reads unmapped logical blocks as physical 0xFFFF)
+ * still answer TIME_OUT, as without an image.
+ */
+static uint8_t *pentax_w32;           /* 0x32000000 window */
+static uint32_t pentax_nand_st0, pentax_nand_cdma, pentax_nand_desc;
+char *pentax_nand_path;
+
+#define PENTAX_W32(a) ldl_le_p(pentax_w32 + ((a) - 0x32000000))
+#define PENTAX_NAND_BLOCKS 1024
+#define PENTAX_NAND_PPB    64
+#define PENTAX_NAND_MAIN   2048
+#define PENTAX_NAND_SPARE  64
+#define PENTAX_NAND_PAGE   (PENTAX_NAND_MAIN + PENTAX_NAND_SPARE)
+#define PENTAX_NAND_META   0x2C       /* metadata offset in the spare */
+
+static uint8_t *pentax_nand_blk[PENTAX_NAND_BLOCKS];    /* NULL = erased */
+static uint8_t pentax_nand_ff[PENTAX_NAND_PAGE];
+static int pentax_nand_fd = -1;                       /* write-through */
+
+static void pentax_nand_inv(uint8_t *p, size_t n)
+{
+    while (n--) {
+        *p++ ^= 0xFF;
+    }
+}
+
+/* Write page pg (p = its main + spare) through to the image file. */
+static void pentax_nand_save(uint32_t pg, const uint8_t *p)
+{
+    uint8_t inv[PENTAX_NAND_PAGE];
+
+    memcpy(inv, p, sizeof(inv));
+    pentax_nand_inv(inv, sizeof(inv));
+    if (pentax_nand_fd >= 0 &&
+        pwrite(pentax_nand_fd, inv, sizeof(inv),
+               (off_t)pg * PENTAX_NAND_PAGE) != PENTAX_NAND_PAGE) {
+        warn_report_once("pentax: nand-image: write failed: %s",
+                         strerror(errno));
+    }
+}
+
+/* Deallocate [o, o + n) of the file (4 KiB aligned); false if unsupported. */
+static bool pentax_nand_punch(off_t o, off_t n)
+{
+#if defined(F_PUNCHHOLE)
+    fpunchhole_t h = { .fp_offset = o, .fp_length = n };
+
+    return !fcntl(pentax_nand_fd, F_PUNCHHOLE, &h);
+#elif defined(FALLOC_FL_PUNCH_HOLE)
+    return !fallocate(pentax_nand_fd,
+                      FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, o, n);
+#else
+    return false;
+#endif
+}
+
+/* Erase block b in the file: a hole, or zeros where holes can't be punched. */
+static void pentax_nand_save_erase(uint32_t b)
+{
+    unsigned i;
+
+    if (pentax_nand_fd < 0 ||
+        pentax_nand_punch((off_t)b * PENTAX_NAND_PPB * PENTAX_NAND_PAGE,
+                          PENTAX_NAND_PPB * PENTAX_NAND_PAGE)) {
+        return;
+    }
+    for (i = 0; i < PENTAX_NAND_PPB; i++) {
+        pentax_nand_save(b * PENTAX_NAND_PPB + i, pentax_nand_ff);
+    }
+}
+
+void pentax_nand_load(const char *path)
+{
+    g_autofree gchar *buf = NULL;
+    gsize len, b, bs = PENTAX_NAND_PPB * PENTAX_NAND_PAGE;
+
+    if (!g_file_get_contents(path, &buf, &len, NULL) || len % bs ||
+        len > PENTAX_NAND_BLOCKS * bs) {
+        error_report("pentax: nand-image %s: want whole blocks of %zu bytes"
+                     " (at most %d)", path, bs, PENTAX_NAND_BLOCKS);
+        exit(1);
+    }
+    memset(pentax_nand_ff, 0xFF, sizeof(pentax_nand_ff));
+    pentax_nand_fd = open(path, O_RDWR);
+    /*
+     * Punch every all-zero (erased) 4 KiB run back into a hole. APFS fills
+     * the gap before any write into a hole with allocated zeros, so a
+     * fresh mknand.py image (37 MB used) or a session's writes would
+     * otherwise keep growing the file. ponytail: done at load only; a
+     * session's fills come back at the next boot.
+     */
+    for (b = 0; pentax_nand_fd >= 0 && b < len; b += 4096) {
+        gsize e = b;
+
+        while (e < len && buffer_is_zero(buf + e, MIN(4096, len - e))) {
+            e += 4096;
+        }
+        if (e > b && !pentax_nand_punch(b, e - b)) {
+            break;
+        }
+        b = e;
+    }
+    pentax_nand_inv((uint8_t *)buf, len);     /* stored inverted */
+    for (b = 0; b < len / bs; b++) {
+        gsize i;
+
+        for (i = 0; i < bs && (uint8_t)buf[b * bs + i] == 0xFF; i++) {
+        }
+        if (i < bs) {               /* keep erased blocks unallocated */
+            pentax_nand_blk[b] = g_memdup2(buf + b * bs, bs);
+        }
+    }
+    if (pentax_nand_fd < 0) {
+        warn_report("pentax: nand-image %s is not writable (%s): writes stay"
+                    " in RAM", path, strerror(errno));
+        return;
+    }
+    if (len < PENTAX_NAND_BLOCKS * bs &&      /* whole chip, as a hole */
+        ftruncate(pentax_nand_fd, PENTAX_NAND_BLOCKS * bs)) {
+        warn_report("pentax: nand-image %s: cannot extend: %s", path,
+                    strerror(errno));
+    }
+}
+
+static void pentax_nand_update(void)
+{
+    qemu_set_irq(pentax_irq(0x66),
+                 (pentax_nand_st0 & PENTAX_W32(0x32800420) & ~0x2000u) ||
+                 (pentax_nand_cdma & PENTAX_W32(0x32800730)));
+}
+
+/* Page n of flash pointer ptr; NULL when out of range. */
+static uint8_t *pentax_nand_page(uint32_t ptr, unsigned n, bool wr)
+{
+    uint32_t pg = (ptr & 0x07FFFFFF) + n, b = pg / PENTAX_NAND_PPB;
+
+    if (b >= PENTAX_NAND_BLOCKS) {
+        return NULL;
+    }
+    if (!pentax_nand_blk[b]) {
+        if (!wr) {
+            return pentax_nand_ff;
+        }
+        pentax_nand_blk[b] = g_malloc(PENTAX_NAND_PPB * PENTAX_NAND_PAGE);
+        memset(pentax_nand_blk[b], 0xFF, PENTAX_NAND_PPB * PENTAX_NAND_PAGE);
+    }
+    return pentax_nand_blk[b] + (pg % PENTAX_NAND_PPB) * PENTAX_NAND_PAGE;
+}
+
+static void pentax_nand_dma(hwaddr a, uint8_t *p, unsigned len, bool wr)
+{
+    if (wr) {
+        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                           p, len);
+    } else {
+        address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                            p, len);
+    }
+}
+
+/* Move pages between the chip and memory; false = no such page. */
+static bool pentax_nand_xfer(uint32_t ptr, uint32_t cmd, unsigned mode,
+                             hwaddr mem, hwaddr meta)
+{
+    bool wr = cmd & 0x100;
+    unsigned i;
+
+    for (i = 0; i < (cmd & 0xFF); i++) {
+        uint8_t *p = pentax_nand_page(ptr, i, wr);
+
+        if (!p) {
+            return false;
+        }
+        if (mode != 0x41) {
+            pentax_nand_dma(mem, p, PENTAX_NAND_MAIN, wr);
+            mem += PENTAX_NAND_MAIN;
+        }
+        if (mode != 0x42) {
+            pentax_nand_dma(mem, p + PENTAX_NAND_MAIN, PENTAX_NAND_SPARE, wr);
+            mem += PENTAX_NAND_SPARE;
+        }
+        if (meta) {
+            pentax_nand_dma(meta, p + PENTAX_NAND_MAIN + PENTAX_NAND_META, 8,
+                            wr);
+            meta += 8;
+        }
+        if (wr) {
+            pentax_nand_save((ptr & 0x07FFFFFF) + i, p);
+        }
+    }
+    return true;
+}
+
+static void pentax_nand_map10(uint32_t data)
+{
+    static unsigned n, mode = 0x42;
+    static bool cdma;
+    static uint32_t ptr, cmd;
+    uint32_t addr = PENTAX_W32(0x32000000);
+
+    if ((addr & 0x0C000000) != 0x08000000) {
+        return;                     /* not a MAP10 (command) access */
+    }
+    if (n == 1) {
+        n = 2;                      /* descriptor / memory address */
+        pentax_nand_desc = data;
+    } else if (data == 0x80 || (data & 0x2000)) {
+        n = 1;                      /* CDMA start / DMA command word */
+        cdma = data == 0x80;
+        ptr = addr;
+        cmd = data;
+    } else if (n == 2 && data == 0) {
+        bool ok = false;
+
+        n = 0;                      /* go */
+        if (cdma) {
+            uint8_t d[0x40];
+
+            address_space_read(&address_space_memory, pentax_nand_desc,
+                               MEMTXATTRS_UNSPECIFIED, d, sizeof(d));
+            ok = pentax_nand_path &&
+                 pentax_nand_xfer(ldl_le_p(d + 8), lduw_le_p(d + 0x10), 0x42,
+                                  (uint32_t)ldl_le_p(d + 0x18),
+                                  (uint32_t)ldl_le_p(d + 0x38));
+            stw_le_p(d + 0x20, 0x8000);
+            address_space_write(&address_space_memory, pentax_nand_desc + 0x20,
+                                MEMTXATTRS_UNSPECIFIED, d + 0x20, 2);
+            pentax_nand_cdma |= 0x2;  /* descriptor done */
+            pentax_nand_st0 |= ok ? 0 : 0x8;          /* TIME_OUT */
+        } else {
+            ok = pentax_nand_path &&
+                 pentax_nand_xfer(ptr, cmd, mode, pentax_nand_desc, 0);
+            pentax_nand_st0 |= ok ? 0x4 : 0x8;        /* DMA_CMD_COMP */
+        }
+        pentax_nand_update();
+    } else if (pentax_nand_path && data >= 0x41 && data <= 0x43) {
+        mode = data;
+    } else if (pentax_nand_path && data == 1) {
+        uint32_t b = (addr & 0x07FFFFFF) / PENTAX_NAND_PPB;
+
+        if (b < PENTAX_NAND_BLOCKS) {
+            g_free(pentax_nand_blk[b]);
+            pentax_nand_blk[b] = NULL;
+            pentax_nand_save_erase(b);
+        }
+        /* ERASE_COMP */
+        pentax_nand_st0 |= b < PENTAX_NAND_BLOCKS ? 0x100 : 0x8;
+        pentax_nand_update();
+    }
+}
+
+/* ---- DMA controller 0x33000000, channel 0 (GIC 0x6C) --------------------
+ * B FUN_4023a6a8 programs channel n at 0x33000000 + n * 0x30: +0x10 bytes
+ * - 1, +0x14 source, +0x18 destination, +0x28 control (bit 28 start, bits
+ * 0/1 interrupt enables); +0x30 low nibble = status (8 = done), cleared by
+ * the ISR FUN_4023a89c (from FUN_4025bb74 on GIC 0x6C), which calls the
+ * channel's callback with it. Only the NAND driver uses channel 0
+ * (FUN_405490fc etc.: bounce-buffer copies of partial pages; callback
+ * FUN_405490d8 turns 8 into event 0x10000000).
+ * ponytail: channel 0 only, one memcpy at start, no width/burst/chaining.
+ */
+static void pentax_dma0_update(void)
+{
+    qemu_set_irq(pentax_irq(0x6C), (PENTAX_W32(0x33000030) & 0xF) &&
+                                 (PENTAX_W32(0x33000028) & 3));
+}
+
+static void pentax_dma0_start(uint32_t ctrl)
+{
+    /* ponytail: capped at one page + spare (the driver copies partial pages) */
+    uint32_t len = MIN(PENTAX_W32(0x33000010), 2047 + 64) + 1;
+    g_autofree uint8_t *buf = g_malloc(len);
+
+    address_space_read(&address_space_memory, (uint32_t)PENTAX_W32(0x33000014),
+                       MEMTXATTRS_UNSPECIFIED, buf, len);
+    address_space_write(&address_space_memory,
+                        (uint32_t)PENTAX_W32(0x33000018),
+                        MEMTXATTRS_UNSPECIFIED, buf, len);
+    stl_le_p(pentax_w32 + 0x1000028, ctrl & ~0x10000000u);
+    stl_le_p(pentax_w32 + 0x1000030, (PENTAX_W32(0x33000030) & ~0xFu) | 8);
+    pentax_dma0_update();
+}
+
+/* Register-file window hooks (machine.c). */
+void pentax_nand_win(uint8_t *mem)
+{
+    pentax_w32 = mem;
+    stl_le_p(mem + 0x800150, PENTAX_NAND_PPB);
+    stl_le_p(mem + 0x800170, PENTAX_NAND_MAIN);
+    stl_le_p(mem + 0x800180, PENTAX_NAND_SPARE);
+}
+
+uint32_t pentax_nand_rd(hwaddr pa, uint32_t val)
+{
+    if (pa == 0x32800410) {
+        val = pentax_nand_st0 | 0x2000;
+    } else if (pa == 0x32800720) {
+        val = pentax_nand_cdma;
+    }
+    return val;
+}
+
+void pentax_nand_wr(hwaddr pa, uint64_t val)
+{
+    if (pa == 0x32000010) {
+        pentax_nand_map10(val);
+    } else if (pa == 0x33000028 && (val & 0x10000000) && pentax_nand_path) {
+        pentax_dma0_start(val);
+    } else if (pa == 0x33000030 || pa == 0x33000028) {
+        pentax_dma0_update();
+    } else if (pa == 0x32800410 || pa == 0x32800720 ||
+               pa == 0x32800420 || pa == 0x32800730) {
+        if (pa == 0x32800410) {
+            pentax_nand_st0 &= ~val;
+        } else if (pa == 0x32800720) {
+            pentax_nand_cdma &= ~val;
+        }
+        pentax_nand_update();
+    }
+}

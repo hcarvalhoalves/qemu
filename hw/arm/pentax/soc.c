@@ -1,0 +1,522 @@
+/*
+ * PENTAX core: reload timers, IPCU mailboxes, MFS UART, F_I2C.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "chardev/char-fe.h"
+#include "system/system.h"
+#include "pentax.h"
+
+/*
+ * 0x2C011000 timer block, 10 channels at +n*0x10 (ctrl +0, count +4,
+ * reload +8).
+ * A FUN_4001c1f8 (delay) loads a channel then polls ctrl bit2 (0x400F68CC),
+ * likely underflow flag: ctrl reads always have bit2 set, so delays end at
+ * once. A FUN_4001e070/FUN_4001e08c read ch6 (+0x64) as a free-running
+ * timebase with timeout = ms * 27000 (constant 0x6978 verified) => 27 MHz
+ * (likely). ponytail: every channel counts down on the virtual clock;
+ * reload ignored for the count; interrupts only on the channels the body
+ * lists (below).
+ * PENTAX_TMR_HZ is the calibration knob.
+ */
+#define PENTAX_TMR_HZ 27000000ULL
+
+static uint32_t pentax_tmr_count(void)
+{
+    return ~(uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                               PENTAX_TMR_HZ, NANOSECONDS_PER_SECOND);
+}
+
+/*
+ * Reload-timer underflow interrupts, GIC 0x80 + channel, only on the
+ * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2,
+ * always read set) and INTE, then writes UF = 0, which drops the line
+ * here. ponytail: prescaler ignored ((reload + 1) ticks of PENTAX_TMR_HZ).
+ */
+static QEMUTimer *pentax_tmr_t[10];
+static uint8_t *pentax_tmr_mem;           /* io-2c window at 0x2C011000 */
+
+static void pentax_tmr_arm(int ch)
+{
+    uint64_t n = (uint32_t)ldl_le_p(pentax_tmr_mem + ch * 16 + 8) + 1ULL;
+
+    timer_mod(pentax_tmr_t[ch], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              muldiv64(n, NANOSECONDS_PER_SECOND, PENTAX_TMR_HZ));
+}
+
+static void pentax_tmr_fire(void *opaque)
+{
+    int ch = (intptr_t)opaque;
+    uint32_t c = ldl_le_p(pentax_tmr_mem + ch * 16);
+
+    if (c & 8) {
+        qemu_set_irq(pentax_irq(0x80 + ch), 1);
+    }
+    if (c & 0x10) {
+        pentax_tmr_arm(ch);
+    }
+}
+
+static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
+{
+    pentax_tmr_mem = mem;
+    if (!pentax_tmr_t[ch]) {
+        pentax_tmr_t[ch] = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_tmr_fire,
+                                        (void *)(intptr_t)ch);
+    }
+    if (!(c & 4) || !(c & 8)) {
+        qemu_set_irq(pentax_irq(0x80 + ch), 0);
+    }
+    if (!(c & 2)) {
+        timer_del(pentax_tmr_t[ch]);
+    } else if (c & 1) {
+        stl_le_p(mem + ch * 16, c & ~1u);   /* TRG reads 0 (inferred) */
+        pentax_tmr_arm(ch);
+    }
+}
+
+/* ---- IPCU 0xFFF50000 ---------------------------------------------------
+ * Verified from B FUN_4049d49c (send) / FUN_4049d598 (IRQ 0x3C, line 12)
+ * and A FUN_400d7f50 (IRQ 0x3D, line 13); both images use mailbox 3.
+ * Mailbox n at 0xFFF50100 + n*0x80: +0 SRC (claim = write 1<<line, read
+ * back; 0 frees), +4 MODE, +8 SEND bit0, +0x10 DSET (dest lines), +0x14
+ * receiver ack (1<<line), +0x34 sender ack-clear (written with +0x38),
+ * +0x40 count, +0x44.. data. Line status 0xFFF50080 + 4*line: bits[11:0]
+ * mailbox offset, bit12 message, bit13 ack. 0xFFF50900 bit n: SRC(n) != 0.
+ * Line L -> GIC ID 0x30 + L (verified for 12/13, likely for the rest).
+ * The same SRC registers serve as inter-core locks (0x402460C4 slot 2 ID
+ * 0x4000, 0x400D8270 ID 0x8000, 0x400D7E8C ID 1<<r8).
+ * ponytail: +0x24 mask and MODE are stored, not interpreted.
+ */
+#define PENTAX_IPCU_MB    16
+#define PENTAX_IPCU_LINES 16
+static uint32_t pentax_ipcu[0x1000 / 4];
+/* bit 2mb msg, 2mb+1 ack */
+static uint32_t pentax_ipcu_pend[PENTAX_IPCU_LINES];
+
+static void pentax_ipcu_update(void)
+{
+    int l;
+
+    for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+        qemu_set_irq(pentax_irq(0x30 + l), pentax_ipcu_pend[l] != 0);
+    }
+}
+
+#define MBR(mb, off) pentax_ipcu[(0x100 + (mb) * 0x80 + (off)) / 4]
+
+static uint64_t pentax_ipcu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    int i, b;
+    uint32_t v = 0;
+
+    if (addr >= 0x80 && addr < 0x80 + 4 * PENTAX_IPCU_LINES) {
+        uint32_t p = pentax_ipcu_pend[(addr - 0x80) / 4];
+
+        if (p) {
+            b = ctz32(p);
+            v = (0x100 + (b / 2) * 0x80) | (b & 1 ? 0x2000 : 0x1000);
+        }
+        return v;
+    }
+    if (addr == 0x900) {
+        for (i = 0; i < PENTAX_IPCU_MB; i++) {
+            v |= (MBR(i, 0) != 0) << i;
+        }
+        return v;
+    }
+    return pentax_ipcu[addr / 4];
+}
+
+static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    int mb = (addr - 0x100) / 0x80, off = (addr - 0x100) % 0x80, l;
+
+    if (addr < 0x100 || mb >= PENTAX_IPCU_MB) {
+        pentax_ipcu[addr / 4] = val;
+        return;
+    }
+    switch (off) {
+    case 0x00: /* SRC: claim if free, 0 releases (no owner check) */
+        if (val == 0 || MBR(mb, 0) == 0) {
+            MBR(mb, 0) = val;
+        }
+        if (val == 0) {
+            for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+                pentax_ipcu_pend[l] &= ~(3u << (2 * mb));
+            }
+        }
+        break;
+    case 0x08: /* SEND */
+        MBR(mb, off) = val;
+        if (val & 1) {
+            for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+                if (MBR(mb, 0x10) & (1u << l)) {
+                    pentax_ipcu_pend[l] |= 1u << (2 * mb);
+                }
+            }
+        }
+        break;
+    case 0x14: /* receiver: clear message, ack to the source lines */
+    case 0x30:
+        for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+            if (val & (1u << l)) {
+                pentax_ipcu_pend[l] &= ~(1u << (2 * mb));
+            }
+        }
+        MBR(mb, 0x38) |= val;
+        MBR(mb, 0x3C) |= val;
+        for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+            if (MBR(mb, 0) & (1u << l)) {
+                pentax_ipcu_pend[l] |= 2u << (2 * mb);
+            }
+        }
+        break;
+    case 0x34: /* sender: ack clear */
+        MBR(mb, 0x38) &= ~val;
+        MBR(mb, 0x3C) &= ~val;
+        if (!MBR(mb, 0x38)) {
+            for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+                pentax_ipcu_pend[l] &= ~(2u << (2 * mb));
+            }
+        }
+        break;
+    default:
+        MBR(mb, off) = val;
+    }
+    pentax_ipcu_update();
+}
+
+static const MemoryRegionOps pentax_ipcu_ops = {
+    .read = pentax_ipcu_read,
+    .write = pentax_ipcu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 8, /* LDRD/STRD, split by impl */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+/* ---- MFS UART 0x2C090000, 6 channels x 0x10 ----------------------------
+ * Byte registers (B driver FUN_40200dd4 putc, FUN_4068a564 console init
+ * on ch5 @115200, A driver FUN_400e7a54): SMR +0 (MD bits 7:5, 2 = CSIO:
+ * likely), SCR +1 (bit4 RIE, bit3 TIE, bit2 TBIE, bit7 UPCL), SSR +3
+ * (bit2 RDRF, bit1 TDRE, bit0 TBI), DR +4/5, BGR +6, FCR0 +0xC, FCR1 +0xD
+ * (bit2 FDRQ, bit1 FTIE), FBYTE +0xE. Interrupt TX mode spins *while*
+ * TDRE = 1 after a DR write, so TDRE drops for PENTAX_UART_TX_NS.
+ * GIC IDs: ch5 RX 0xCE / TX 0xCF (verified: B table 0x41011880 -> 0x40201279
+ * / 0x4020122d); ch0-4 RX 0xA2 + 2n / TX 0xA3 + 2n (likely).
+ * In CSIO mode a DR write also "receives" a byte into the RX FIFO (A's SPI
+ * exchanges in FUN_4000bd60 / FUN_4001e760 wait for RDRF): 0x00, or on ch2
+ * the body sub-MCU's byte (see pentax_mcu_xfer). FBYTE must report the real RX
+ * FIFO fill (FBYTE2 when FCR1.FSEL = 0): A FUN_4007d3d0 copies FBYTE2 bytes
+ * per poll without a bounds check (a stored 0x0A overflowed its stack).
+ * ponytail: no FIFO depth, no baud timing; ch5 is the only one on serial0.
+ */
+#define PENTAX_UART_CH    6
+#define PENTAX_UART_TX_NS 2000
+typedef struct {
+    uint8_t r[16];
+    bool tx_busy, fdrq;
+    unsigned rx_cnt, rx_head;
+    uint8_t rx[64];             /* RX FIFO */
+    QEMUTimer *t;
+    qemu_irq irx, itx;
+    CharFrontend *chr;
+} PentaxUart;
+static PentaxUart pentax_uart[PENTAX_UART_CH];
+
+static void pentax_uart_update(PentaxUart *u)
+{
+    uint8_t scr = u->r[1], fcr1 = u->r[0xd];
+
+    qemu_set_irq(u->itx, ((scr & 0xc) && !u->tx_busy) ||
+                 ((fcr1 & 2) && u->fdrq));
+    qemu_set_irq(u->irx, (scr & 0x10) && u->rx_cnt);
+}
+
+static void pentax_uart_tick(void *opaque)
+{
+    PentaxUart *u = opaque;
+
+    u->tx_busy = false;
+    u->fdrq = true;
+    pentax_uart_update(u);
+}
+
+static uint64_t pentax_uart_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t v = 0;
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        PentaxUart *u = &pentax_uart[(addr + i) / 16];
+        unsigned o = (addr + i) % 16;
+        uint8_t b = u->r[o];
+
+        if (o == 3) {
+            b = (b & ~7) | (u->rx_cnt ? 4 : 0) | (u->tx_busy ? 0 : 3);
+        } else if (o == 4) {
+            if (u->rx_cnt) {
+                b = u->rx[u->rx_head++ % 64];
+                u->rx_cnt--;
+            } else {
+                b = 0;
+            }
+            if (u->chr) {
+                qemu_chr_fe_accept_input(u->chr);
+            }
+            pentax_uart_update(u);
+        } else if (o == 0xd) {
+            b = (b & ~4) | (u->fdrq << 2);
+        } else if (o == 0xe || o == 0xf) {
+            /* FBYTE1/2: TX FIFO empties at once; RX FIFO is the other one */
+            b = (o == 0xf) == !(u->r[0xd] & 1) ? MIN(u->rx_cnt, 0xff) : 0;
+        }
+        v |= (uint64_t)b << (8 * i);
+    }
+    return v;
+}
+
+static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        PentaxUart *u = &pentax_uart[(addr + i) / 16];
+        unsigned o = (addr + i) % 16;
+        uint8_t b = val >> (8 * i);
+
+        switch (o) {
+        case 1:
+            if (u == &pentax_uart[4] && (b & 3) && !(u->r[1] & 3)) {
+                pentax_ppu_txrx();  /* PPU SPI frame ends on TXE|RXE */
+            }
+            u->r[1] = b & 0x7f; /* UPCL self-clears */
+            break;
+        case 3:
+            break;              /* REC (bit7) clears errors; none modelled */
+        case 4:
+            if (u->chr) {
+                qemu_chr_fe_write_all(u->chr, &b, 1);
+            }
+            if ((u->r[0] >> 5) == 2 && u->rx_cnt < 64) {
+                /* CSIO: clocks one byte in; ch2 slave = body sub-MCU */
+                u->rx[(u->rx_head + u->rx_cnt++) % 64] =
+                    u == &pentax_uart[2] && pentax_mcu_selected() ?
+                    pentax_mcu_xfer(b) :
+                    u == &pentax_uart[1] ? pentax_dpu_xfer(b) : 0;
+            }
+            u->tx_busy = true;
+            timer_mod(u->t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      PENTAX_UART_TX_NS);
+            break;
+        case 0xd:
+            if (!(b & 4)) {
+                u->fdrq = false;
+            }
+            u->r[o] = b & ~4;
+            break;
+        default:
+            u->r[o] = b;
+        }
+        pentax_uart_update(u);
+    }
+}
+
+static const MemoryRegionOps pentax_uart_ops = {
+    .read = pentax_uart_read,
+    .write = pentax_uart_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8, /* LDRD/STRD, split by impl */
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+static int pentax_uart_can_rx(void *opaque)
+{
+    return !((PentaxUart *)opaque)->rx_cnt;
+}
+
+static void pentax_uart_rx(void *opaque, const uint8_t *buf, int size)
+{
+    PentaxUart *u = opaque;
+
+    u->rx[u->rx_head % 64] = buf[0];
+    u->rx_cnt = 1;
+    pentax_uart_update(u);
+}
+
+/* ---- F_I2C masters 0x2C013000 + n*0x400 --------------------------------
+ * SynQuacer/F_I2C bits, layout seen in A's bit-level driver (FUN_400151f0..
+ * FUN_40015524, object +0x20..+0x3c): BCR +0 (BER 7, SCC 5, MSS 4, INT 0;
+ * writing INT=0 starts the next byte), BSR +4 (BB 7, AL 5, LRB 4, TRX 3),
+ * DAR +0x18, CCR +0x1C (EN 5). Transfers complete instantly (INT reads 1).
+ * Devices: every 7-bit address ACKs and is a 256-byte register file with an
+ * auto-incrementing pointer (ponytail: shared by all channels). Presets:
+ *  0x1C reg 0x0D = 0x2A: accelerometer WHO_AM_I ('*', A FUN_40099bac
+ *       "ACC-IC ID"); MMA8452Q-like (likely).
+ *  0x30 reg 0x30 bit7 forced: B FUN_403a8d50 "I2CReadDataWithReadStatus"
+ *       re-reads reg 0x30 until bit7 is set, without a timeout (verified);
+ *       the bit's meaning is unknown (device likely the PMIC).
+ */
+#define PENTAX_I2C_CH 4
+typedef struct {
+    uint32_t r[0x400 / 4];
+    bool rd, first, scc;
+    uint8_t addr, ptr;
+} PentaxI2c;
+static PentaxI2c pentax_i2c[PENTAX_I2C_CH];
+static uint8_t pentax_i2c_dev[128][256] = { [0x1C][0x0D] = 0x2A };
+
+static void pentax_i2c_start(PentaxI2c *c)
+{
+    c->addr = c->r[0x18 / 4] >> 1;
+    c->rd = c->r[0x18 / 4] & 1;
+    c->first = true;
+}
+
+static void pentax_i2c_byte(PentaxI2c *c)
+{
+    uint8_t *dev = pentax_i2c_dev[c->addr & 0x7f];
+
+    if (c->rd) {
+        c->r[0x18 / 4] = dev[c->ptr] |
+                         (c->addr == 0x30 && c->ptr == 0x30 ? 0x80 : 0);
+        c->ptr++;
+    } else if (c->first) {
+        c->ptr = c->r[0x18 / 4];
+        c->first = false;
+    } else {
+        dev[c->ptr++] = c->r[0x18 / 4];
+    }
+}
+
+static uint64_t pentax_i2c_read(void *opaque, hwaddr addr, unsigned size)
+{
+    PentaxI2c *c = &pentax_i2c[addr / 0x400];
+    hwaddr o = addr % 0x400;
+    uint32_t bcr = c->r[0];
+
+    if (o == 0) {
+        return bcr | 1;
+    }
+    if (o == 4) {
+        return (bcr & 0x10 ? 0x80 : 0) | (c->rd ? 0 : 0x08);
+    }
+    return c->r[o / 4];
+}
+
+static void pentax_i2c_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    PentaxI2c *c = &pentax_i2c[addr / 0x400];
+    hwaddr o = addr % 0x400;
+    uint32_t old = c->r[0];
+
+    qemu_log_mask(LOG_UNIMP, "k1ii-i2c%d: cpu%d wr +0x%" HWADDR_PRIx " = 0x%"
+                  PRIx64 " (addr 0x%02x %s ptr 0x%02x) lr=%08x\n",
+                  (int)(addr / 0x400),
+                  current_cpu ? current_cpu->cpu_index : -1,
+                  o, val, c->addr, c->rd ? "rd" : "wr", c->ptr, pentax_lr());
+
+    if (o != 0) {
+        c->r[o / 4] = val;
+        return;
+    }
+    /* BER: no bus errors; SCC self-clears; INT computed */
+    c->r[0] = val & ~0xA1;
+    if (!(old & 0x10) && (val & 0x10)) {
+        pentax_i2c_start(c);      /* START: address byte from DAR */
+    } else if ((val & 0x30) == 0x30 && (val & 1)) {
+        c->scc = true;          /* repeated START runs when INT is cleared */
+    } else if ((val & 0x10) && !(val & 1)) {
+        if ((val & 0x20) || c->scc) {
+            c->scc = false;
+            pentax_i2c_start(c);  /* repeated START */
+        } else {
+            pentax_i2c_byte(c);
+        }
+    }
+}
+
+static const MemoryRegionOps pentax_i2c_ops = {
+    .read = pentax_i2c_read,
+    .write = pentax_i2c_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void pentax_uart_init(void)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+    int n;
+
+    for (n = 0; n < PENTAX_UART_CH; n++) {
+        PentaxUart *u = &pentax_uart[n];
+
+        u->fdrq = true;
+        u->t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_uart_tick, u);
+        u->irx = pentax_irq(n == 5 ? 0xCE : 0xA2 + 2 * n);
+        u->itx = pentax_irq(n == 5 ? 0xCF : 0xA3 + 2 * n);
+    }
+    if (serial_hd(0)) {
+        PentaxUart *u = &pentax_uart[5];
+
+        u->chr = g_new0(CharFrontend, 1);
+        qemu_chr_fe_init(u->chr, serial_hd(0), &error_fatal);
+        qemu_chr_fe_set_handlers(u->chr, pentax_uart_can_rx, pentax_uart_rx,
+                                 NULL, NULL, u, NULL, true);
+    }
+    memory_region_init_io(mr, NULL, &pentax_uart_ops, NULL, "k1ii-uart",
+                          PENTAX_UART_CH * 16);
+    memory_region_add_subregion(get_system_memory(), 0x2C090000, mr);
+}
+
+/* Register-file window hooks (machine.c); true: the read is answered. */
+bool pentax_soc_rd(hwaddr pa, uint32_t *val)
+{
+    if (pa >= 0x2C011000 && pa < 0x2C0110A0) {
+        if ((pa & 0xf) == 0) {
+            *val |= 0x4;
+            return true;
+        }
+        if ((pa & 0xf) == 4) {
+            *val = pentax_tmr_count();
+            return true;
+        }
+    }
+    return false;
+}
+
+void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
+{
+    if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF) &&
+        (pentax_body->tmr_irqs >> ((pa >> 4) & 0xF) & 1)) {
+        pentax_tmr_write(w->mem + addr - (pa - 0x2C011000), (pa >> 4) & 0xF,
+                         val);
+    }
+}
+
+void pentax_soc_init(void)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+    memory_region_init_io(mr, NULL, &pentax_ipcu_ops, NULL, "k1ii-ipcu",
+                          0x1000);
+    memory_region_add_subregion(sysmem, 0xFFF50000, mr);
+    pentax_uart_init();
+    mr = g_new(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &pentax_i2c_ops, NULL, "k1ii-i2c",
+                          PENTAX_I2C_CH * 0x400);
+    memory_region_add_subregion(sysmem, 0x2C013000, mr);
+}

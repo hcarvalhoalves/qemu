@@ -1,0 +1,210 @@
+/*
+ * PENTAX Milbeaut PRIME IV bodies: shared core interface.
+ *
+ * The core (machine.c, soc.c, io.c, nand.c, display.c, codec.c, sensor.c)
+ * models the SoC and the board parts every supported body shares. What
+ * differs between bodies is data in a PentaxBody (k1ii.c, kp.c), which
+ * the body's machine type hands to pentax_init().
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef HW_ARM_PENTAX_H
+#define HW_ARM_PENTAX_H
+
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/bswap.h"
+#include "qemu/units.h"
+#include "hw/core/boards.h"
+#include "hw/core/irq.h"
+#include "system/address-spaces.h"
+#include "ui/input.h"
+#ifdef CONFIG_VNC_JPEG
+#include <jpeglib.h>       /* libjpeg, already linked for VNC */
+#endif
+
+/* ---- body description ------------------------------------------------- */
+
+/* Where a host key's bit lives (resolved by io.c). */
+typedef enum {
+    PK_ROW0, PK_ROW1, PK_ROW2, PK_ROW3,     /* DPU reg 0, key rows 0-3 */
+    PK_REG1,                                /* DPU reg 1 levels */
+    PK_PWR,                                 /* power block 0xD0004008 */
+    PK_GP,                                  /* SwR / AF start GPIO bits */
+    PK_MCUSW0,                              /* CpuSwitch byte 0 (sub-MCU) */
+} PentaxKeyDst;
+
+/* Host key -> active-low bit; toggle: each release flips the line. */
+typedef struct {
+    int qcode;
+    uint8_t dst, mask;
+    bool toggle;
+} PentaxKey;
+
+/*
+ * A rotary dial on DPU key row `row`: keys[row] = (keys[row] & ~mask) |
+ * codes[pos] << shift. dec/inc = 0: the digit keys 0-9 select position
+ * 0-9; else those qcodes step it cyclically. pos starts at `start`.
+ */
+typedef struct {
+    uint8_t row, shift, mask;
+    const uint8_t *codes;
+    uint8_t n, start;
+    int dec, inc;
+} PentaxDial;
+
+/* A CpuInformation command the sub-MCU answers, and its reply length. */
+typedef struct {
+    uint8_t cmd, len;
+} PentaxMcuReply;
+
+/*
+ * A PPU register read: when the last read header named `reg` and the data
+ * phase is nmin..nmax bytes, the reply starts with data[0..len-1].
+ */
+typedef struct {
+    uint32_t reg;
+    uint8_t nmin, nmax, len;
+    uint8_t data[16];
+} PentaxPpuReply;
+
+/*
+ * The image sensor's (CIS) register link and the registers that set its
+ * exposure (sensor.c). A register field is the byte at lo, plus the low
+ * hbits of the byte at hi as bits 8 and up (hbits 0: lo only).
+ */
+typedef enum {
+    PENTAX_CIS_NONE,        /* not modelled: the sensor ignores exposure */
+    PENTAX_CIS_GPIO,        /* bit-banged: CE active low, data LSB first on
+                             * the clock's rising edge */
+    PENTAX_CIS_SPI,         /* SPI unit 0xD0005000, select bit ce_bit of +0 */
+} PentaxCisBus;
+
+typedef struct {
+    uint16_t lo, hi;
+    uint8_t hbits;
+} PentaxCisField;
+
+typedef struct {
+    uint8_t bus;                        /* PentaxCisBus */
+    uint32_t ce, clk;                   /* GPIO ports: CE; clock and data */
+    uint8_t ce_bit, clk_bit, dat_bit;
+    uint8_t op, abytes;     /* write frame: op, register (MSB first), value */
+    PentaxCisField shr, svr, gain;      /* shutter, frames, analog gain */
+    uint8_t shr_mul, shr_sub;           /* lines from the end: SHR*mul - sub */
+    uint16_t vmax;                      /* LV lines per frame */
+    uint16_t lt_ns;                     /* LV line time */
+} PentaxCis;
+
+typedef struct PentaxBody {
+    uint32_t entry;                     /* image B reset vector */
+    uint8_t keys_idle[4];               /* DPU key rows at reset */
+    const PentaxKey *keys;              /* on top of the common keys */
+    unsigned nkeys;
+    const PentaxDial *dials;
+    unsigned ndials;
+    const PentaxMcuReply *mcu;          /* answered commands only */
+    unsigned nmcu;
+    const PentaxPpuReply *ppu;
+    unsigned nppu;
+    uint32_t tmr_irqs;                  /* timer channels with underflow IRQ */
+    bool sric_cs_pullup;                /* SRIC CS high until first driven */
+    bool lv_exiu_pulse;                 /* EXIU ch 30 pulse per LV frame */
+    bool jpeg_rate_size;                /* rate passes use +0x1C/+0x18 size */
+    PentaxCis cis;
+} PentaxBody;
+
+#define TYPE_PENTAX_MACHINE MACHINE_TYPE_NAME("pentax-common")
+
+extern const PentaxBody *pentax_body;
+void pentax_init(MachineState *machine, const PentaxBody *body);
+
+/* ---- shared core ------------------------------------------------------ */
+
+typedef struct {
+    hwaddr base;
+    uint8_t *mem;
+    bool log;       /* imaging pipeline window: goes to mmio-log */
+    bool quiet;     /* don't trace under -d unimp */
+} PentaxWin;
+
+#define PENTAX_RD(a, b, n) \
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n)
+#define PENTAX_WR(a, b, n) \
+    address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n)
+
+extern uint8_t *pentax_w20;         /* 0x20000000 window (imaging, display) */
+extern uint8_t *pentax_d0;          /* 0xD0000000 window (GPIO, power) */
+#define PENTAX_W20(a) ((uint32_t)ldl_le_p(pentax_w20 + ((a) - 0x20000000)))
+#define PENTAX_GPIO(a) ldl_le_p(pentax_d0 + ((a) - 0xD0000000))
+#define PENTAX_IZA(o) PENTAX_W20(0x20080000 + (o))
+
+qemu_irq pentax_irq(int gic_id);
+uint32_t pentax_lr(void);
+
+/* machine properties */
+extern uint8_t pentax_osd_top, pentax_honor_force;
+extern int pentax_ev_q12;
+/* sensor-raw-exposure T:ISO:F */
+extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
+extern char *pentax_scene_path, *pentax_sraw_path, *pentax_nand_path;
+
+/* soc.c: timers, IPCU, UART, I2C */
+bool pentax_soc_rd(hwaddr pa, uint32_t *val);
+void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+void pentax_soc_init(void);
+
+/* io.c: sub-MCU, EXIU, GPIO inputs, DPU expander, keyboard */
+extern uint8_t pentax_mcu_sw[5];
+uint32_t pentax_io_rd(PentaxWin *w, hwaddr pa, unsigned size, uint32_t val);
+void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0);
+void pentax_io_init(void);
+bool pentax_mcu_selected(void);
+uint8_t pentax_mcu_xfer(uint8_t out);
+uint8_t pentax_dpu_xfer(uint8_t out);
+void pentax_exiu_ppu_pulse(void);
+void pentax_kbd_init(void);
+
+/* nand.c: Denali NAND, DMA ch0 */
+uint32_t pentax_nand_rd(hwaddr pa, uint32_t val);
+void pentax_nand_wr(hwaddr pa, uint64_t val);
+void pentax_nand_win(uint8_t *mem);
+void pentax_nand_load(const char *path);
+
+/* display.c: XCH, LCD, scan-out, IZA */
+uint32_t pentax_display_rd(hwaddr pa, uint32_t val);
+void pentax_display_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+void pentax_display_init(void);
+void pentax_iza_lv_frame(void);
+
+/* codec.c: RAW and JPEG codecs */
+uint32_t pentax_codec_rd(hwaddr pa, uint32_t val);
+void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+#ifdef CONFIG_VNC_JPEG
+typedef struct {
+    struct jpeg_error_mgr pub;
+    /*
+     * sigjmp_buf, saved without the signal mask: macOS setjmp/longjmp save
+     * and restore it with sigprocmask, which there set the whole process's
+     * mask to the vCPU thread's (all blocked), so QEMU then ignored SIGTERM.
+     */
+    sigjmp_buf jb;
+} PentaxJerr;
+void pentax_jpg_error(j_common_ptr c);
+#endif
+
+/* sensor.c: scene, sensor mock, sensor-raw, B2Y, LV, AE/AWB, PPU */
+extern uint8_t *pentax_sraw;            /* sensor-raw frame, u16 LE */
+extern gsize pentax_sraw_len;
+extern uint32_t pentax_sraw_at;
+uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val);
+void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+void pentax_sensor_load(void);
+void pentax_scene_row(int y, int w, int h, uint8_t *ycc);
+void pentax_put_scene(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
+                      int w, int h, bool c420,
+                      void (*row)(int y, int w, int h, uint8_t *ycc));
+void pentax_lv_picture(void);
+void pentax_ppu_txrx(void);
+
+#endif
