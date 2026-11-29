@@ -26,7 +26,7 @@
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
  *        [,honor-force=0|1][,sensor-image=JPEG][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
- *        [,af=0|1][,scene-focus=PULSES]
+ *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
  *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
  *   image B entry, in Secure SVC, MMU off). mmio-log records every write
@@ -435,6 +435,42 @@ static void pentax_set_rawexp(Object *obj, const char *v, Error **errp)
     pentax_sraw_f = f;
 }
 
+static char *pentax_get_faces(Object *obj, Error **errp)
+{
+    GString *g = g_string_new("");
+    int i;
+
+    for (i = 0; i < pentax_nfaces; i++) {
+        g_string_append_printf(g, "%s%g:%g:%g:%g", i ? "/" : "",
+                               pentax_faces[i][0], pentax_faces[i][1],
+                               pentax_faces[i][2], pentax_faces[i][3]);
+    }
+    return g_string_free(g, false);
+}
+
+/* "x:y:w:h[/x:y:w:h...]", each in 0..1 of the scene; "" = none */
+static void pentax_set_faces(Object *obj, const char *v, Error **errp)
+{
+    g_auto(GStrv) l = g_strsplit(v, "/", 0);
+    float f[PENTAX_MAX_FACES][4];
+    int n, c;
+
+    for (n = 0; *v && l[n]; n++) {
+        if (n == PENTAX_MAX_FACES ||
+            sscanf(l[n], "%f:%f:%f:%f%n", &f[n][0], &f[n][1], &f[n][2],
+                   &f[n][3], &c) != 4 || l[n][c] ||
+            !(f[n][0] >= 0 && f[n][1] >= 0 && f[n][2] > 0 && f[n][3] > 0 &&
+              f[n][0] + f[n][2] <= 1 && f[n][1] + f[n][3] <= 1)) {
+            error_setg(errp, "pentax: scene-faces must be x:y:w:h[/...] "
+                       "inside 0..1 of the scene, at most %d faces",
+                       PENTAX_MAX_FACES);
+            return;
+        }
+    }
+    memcpy(pentax_faces, f, sizeof(f[0]) * n);
+    pentax_nfaces = n;
+}
+
 static char *pentax_get_nand(Object *obj, Error **errp)
 {
     return g_strdup(pentax_nand_path ? pentax_nand_path : "");
@@ -508,6 +544,11 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "scene-ev",
         "scene brightness in EV (default 0) for the LV picture and the AE "
         "statistics; settable at run time (qom-set /machine scene-ev 2)");
+    object_class_property_add_str(oc, "scene-faces", pentax_get_faces,
+                                  pentax_set_faces);
+    object_class_property_set_description(oc, "scene-faces",
+        "faces the live-view face detector reports, as x:y:w:h[/...] in "
+        "0..1 of the scene (default none); settable at run time");
     object_class_property_add_str(oc, "nand-image", pentax_get_nand,
                                   pentax_set_nand);
     object_class_property_set_description(oc, "nand-image",

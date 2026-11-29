@@ -1755,17 +1755,59 @@ void pentax_ppu_txrx(void)
  *    [+0x46C]).
  * Unmodelled, the capture never ended and the FD task only woke with an
  * error when LV stopped: [FDS] FD ERROR! (-6).
+ * The search's candidate list (FACT, the AHFD library's reader
+ * FUN_40594c54): count = +0x58 + +0x5C, at [+0x470], 8 bytes each:
+ *  word 0: bits 0-19 score (0 = dropped), bits 24-29 pose (index into
+ *          the library's (roll, yaw) table 0x40D21A8C; 0 = upright,
+ *          frontal);
+ *  word 1: bits 0-7 scale (index into the scale steps the driver
+ *          programs at +0x1C00, two u16 per word, high half first, count
+ *          +0x0C bits 0-7; 1024 = 1x), bits 8-17 centre x, bits 20-29
+ *          centre y, in the captured frame's pixels.
+ * The library takes a face of side 1 + step x 21 / 1024 (its window
+ * [ctx+0x10C] = 22) and drops one that leaves the frame.
  * ponytail: the capture ends at the next frame end and copies the Y of
  * the last LV picture (the Vram, so zoomed when LV is; the camera takes
  * the B2Y frame), box-filtered; the other engines end 2 ms after
- * their start and find nothing (zero counts and results, no list
- * written), so the library reports no face (its 100 every frame).
- * Upgrade: decode the candidate list and fill it from a detector on the
- * captured Y.
+ * their start; the search reports the scene-faces rectangles (scene
+ * coordinates, so off when zoomed), not faces it finds in the Y: no
+ * detector. Upgrade: a detector on the captured Y.
  */
-static uint32_t pentax_ahip_st, pentax_ahip_go;
+static uint32_t pentax_ahip_st, pentax_ahip_go, pentax_ahip_nfd;
 static bool pentax_ahip_cap;
 static QEMUTimer *pentax_ahip_t;
+float pentax_faces[PENTAX_MAX_FACES][4];
+int pentax_nfaces;
+
+/* Search start: one candidate per scene face, at the nearest scale */
+static void pentax_ahip_search(void)
+{
+    uint32_t s = PENTAX_W20(0x24140210), w = s & 0xFFFF, h = s >> 16;
+    uint32_t n = PENTAX_W20(0x2414000C) & 0xFF;
+    uint32_t e[2];
+    int i, k, best;
+
+    pentax_ahip_nfd = 0;
+    for (i = 0; i < pentax_nfaces && n; i++) {
+        float *f = pentax_faces[i];
+        double side = (f[2] * w + f[3] * h) / 2, d, bd = 1e9;
+        uint32_t cx = (f[0] + f[2] / 2) * w, cy = (f[1] + f[3] / 2) * h;
+
+        for (best = 0, k = 0; k < n; k++) {
+            uint32_t t = PENTAX_W20(0x24141C00 + k / 2 * 4) >>
+                         (k & 1 ? 0 : 16) & 0xFFFF;
+            d = fabs(1 + t * 21 / 1024.0 - side);
+            if (d < bd) {
+                bd = d;
+                best = k;
+            }
+        }
+        e[0] = cpu_to_le32(0x80000);   /* ponytail: any score, upright */
+        e[1] = cpu_to_le32(best | MIN(cx, 1023) << 8 | MIN(cy, 1023) << 20);
+        PENTAX_WR(PENTAX_W20(0x24140470) + pentax_ahip_nfd * 8, e, 8);
+        pentax_ahip_nfd++;
+    }
+}
 
 static void pentax_ahip_update(void)
 {
@@ -1865,6 +1907,9 @@ static void pentax_ahip_wr(hwaddr pa, uint64_t val)
                                              pentax_ahip_done, NULL);
             }
             pentax_ahip_go |= eng[i].done;
+            if (i == 0) {
+                pentax_ahip_search();
+            }
             timer_mod(pentax_ahip_t,
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
         }
@@ -1898,7 +1943,11 @@ uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val)
             val = pentax_nrf[i];
         }
     }
-    if (pa == 0x24140418) {
+    if (pa == 0x24140058) {
+        val = pentax_ahip_nfd;
+    } else if (pa == 0x2414005C) {
+        val = 0;
+    } else if (pa == 0x24140418) {
         val = pentax_ahip_st;
     } else if (pa == 0x20040030) {
         val = pentax_vd;
