@@ -1527,6 +1527,8 @@ static void pentax_unit_done(void *opaque)
     pentax_sensor_update();
 }
 
+static void pentax_ahip_frame(void);
+
 static void pentax_vd_tick(void *opaque)
 {
     pentax_b2y_busy = false;
@@ -1538,6 +1540,7 @@ static void pentax_vd_tick(void *opaque)
             pentax_vd |= 0x1111;
         } else {
             pentax_iza_lv_frame();
+            pentax_ahip_frame();
             pentax_frame++;
             pentax_yintf |= 0x80;
             if (PENTAX_W20(0x20044F00) & 1) {     /* LV: PWCH6 runs free */
@@ -1630,6 +1633,111 @@ void pentax_ppu_txrx(void)
     }
 }
 
+/*
+ * AHIP 0x24140000 (AhipDriver, image B; FACT from its ISR FUN_402ef920
+ * and the start functions): three engines, each started by writing bit 0
+ * of its control register, ending with a status bit in +0x418 (& enable
+ * +0x410, W1C at +0x414) on GIC 0x50, which ImageInterruptService posts
+ * as event 0x80000049 without reading a register (FUN_4060e8bc); the
+ * AHIP listener (FUN_404495ec) runs the ISR on that event:
+ *  +0x200 capture (FUN_402f1204): the next live-view frame, reduced to
+ *    the +0x210 size (W | H << 16, 320x208), Y at [+0x458] -> 0x100000;
+ *  +0x010 search (the ISR's tail starts it on a captured frame) -> 0x20000,
+ *    which hands the frame to the waiting FaceDetectionService (flag 8,
+ *    FUN_4028d544); the frame's +0x2C = [+0x58] + [+0x5C] and its list
+ *    at [+0x470] (0x2000 bytes) go to the AHFD library (FUN_405a11fc).
+ *    Its search windows +0x1C-0x30 and the table RAM +0x1000-0x8FFF the
+ *    driver loads (cascade-like words) make it the face-candidate
+ *    detector (INF);
+ *  +0x100 block search (FUN_402f002c, MovieShakeReductionService
+ *    FUN_404188f8: up to 5 windows with a search range at +0x10C + 0x28 n)
+ *    -> 0x80000 (results +0x11C + 0x28 n) and 0x40000 (a list at
+ *    [+0x46C]).
+ * Unmodelled, the capture never ended and the FD task only woke with an
+ * error when LV stopped: [FDS] FD ERROR! (-6).
+ * ponytail: the capture ends at the next frame end and copies the Y of
+ * the last LV picture (the Vram, so zoomed when LV is; the camera takes
+ * the B2Y frame), nearest neighbour; the other engines end 2 ms after
+ * their start and find nothing (zero counts and results, no list
+ * written), so the library reports no face (its 100 every frame).
+ * Upgrade: decode the candidate list and fill it from a detector on the
+ * captured Y.
+ */
+static uint32_t pentax_ahip_st, pentax_ahip_go;
+static bool pentax_ahip_cap;
+static QEMUTimer *pentax_ahip_t;
+
+static void pentax_ahip_update(void)
+{
+    qemu_set_irq(pentax_irq(0x50),
+                 pentax_ahip_st & PENTAX_W20(0x24140410));
+}
+
+static void pentax_ahip_done(void *opaque)
+{
+    pentax_ahip_st |= pentax_ahip_go;
+    pentax_ahip_go = 0;
+    pentax_ahip_update();
+}
+
+/* LV frame end: a started capture takes this frame */
+static void pentax_ahip_frame(void)
+{
+    uint32_t s = PENTAX_W20(0x24140210), w = s & 0xFFFF, h = s >> 16;
+    uint32_t s1 = PENTAX_IZA(0x260), w1 = s1 & 0xFFFF, h1 = s1 >> 16;
+    g_autofree uint8_t *in = NULL, *out = NULL;
+    uint32_t x, y;
+
+    if (!pentax_ahip_cap) {
+        return;
+    }
+    in = g_malloc(w1 ?: 1);
+    out = g_malloc(w ?: 1);
+    for (y = 0; w1 && h1 && w <= 4096 && w1 <= 8192 && y < h; y++) {
+        PENTAX_RD(PENTAX_IZA(0x264) + (hwaddr)(y * h1 / h) *
+                  PENTAX_IZA(0x250), in, w1);
+        for (x = 0; x < w; x++) {
+            out[x] = in[x * w1 / w];
+        }
+        PENTAX_WR(PENTAX_W20(0x24140458) + (hwaddr)y * w, out, w);
+    }
+    pentax_ahip_cap = false;
+    pentax_ahip_st |= 0x100000;
+    pentax_ahip_update();
+}
+
+static void pentax_ahip_wr(hwaddr pa, uint64_t val)
+{
+    static const struct {
+        hwaddr ctl;
+        uint32_t done;
+    } eng[] = {
+        { 0x24140010, 0x20000 }, { 0x24140100, 0xC0000 },
+    };
+    int i;
+
+    if (pa == 0x24140200 && (val & 1)) {
+        pentax_ahip_cap = true;
+    }
+    for (i = 0; i < ARRAY_SIZE(eng); i++) {
+        if (pa == eng[i].ctl && (val & 1)) {
+            if (!pentax_ahip_t) {
+                pentax_ahip_t = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                             pentax_ahip_done, NULL);
+            }
+            pentax_ahip_go |= eng[i].done;
+            timer_mod(pentax_ahip_t,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2 * SCALE_MS);
+        }
+    }
+    if (pa == 0x24140414) {
+        pentax_ahip_st &= ~val;
+    }
+    if (pa == 0x24140410 || pa == 0x24140414) {
+        pentax_ahip_update();
+    }
+}
+
 /* Register-file window hooks (machine.c). */
 uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val)
 {
@@ -1651,7 +1759,9 @@ uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val)
             val = pentax_nrf[i];
         }
     }
-    if (pa == 0x20040030) {
+    if (pa == 0x24140418) {
+        val = pentax_ahip_st;
+    } else if (pa == 0x20040030) {
         val = pentax_vd;
     } else if (pa == 0x20061084) {
         val = pentax_yintf;
@@ -1667,6 +1777,7 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
 
     pentax_cis_wr(pa, val);
     pentax_aes_wr(pa, val);
+    pentax_ahip_wr(pa, val);
     for (i = 0; i < 2; i++) {
         if (pa == pentax_nr[i].trg && (val & 1)) {      /* ends in 100 ms */
             if (!pentax_nr_t[i]) {
