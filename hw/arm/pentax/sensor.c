@@ -1757,7 +1757,7 @@ void pentax_ppu_txrx(void)
  * error when LV stopped: [FDS] FD ERROR! (-6).
  * ponytail: the capture ends at the next frame end and copies the Y of
  * the last LV picture (the Vram, so zoomed when LV is; the camera takes
- * the B2Y frame), nearest neighbour; the other engines end 2 ms after
+ * the B2Y frame), box-filtered; the other engines end 2 ms after
  * their start and find nothing (zero counts and results, no list
  * written), so the library reports no face (its 100 every frame).
  * Upgrade: decode the candidate list and fill it from a detector on the
@@ -1780,27 +1780,66 @@ static void pentax_ahip_done(void *opaque)
     pentax_ahip_update();
 }
 
-/* LV frame end: a started capture takes this frame */
+/*
+ * LV frame end: a started capture takes this frame. Besides the Y it
+ * writes three 256-bin u32 histograms at [+0x448] (FACT: the library's
+ * FUN_40596a04 takes 1% / 50% / 99% points of the first and the 1-99%
+ * ranges of the other two, over [+0x220] = (W / 2) x (H / 2 - 1)
+ * pixels; a dark median or bright one switches its classifier, flat
+ * second and third ones switch the luma gate off). INF: Y, Cb, Cr of
+ * the half-size frame. Without them the median read 255 and the library
+ * took its backlit classifier, which rejects every face.
+ * ponytail: the 160 x 104 planes after the Y and at [+0x450] / [+0x454]
+ * are not written (the library never read them in our traces).
+ */
 static void pentax_ahip_frame(void)
 {
     uint32_t s = PENTAX_W20(0x24140210), w = s & 0xFFFF, h = s >> 16;
     uint32_t s1 = PENTAX_IZA(0x260), w1 = s1 & 0xFFFF, h1 = s1 >> 16;
-    g_autofree uint8_t *in = NULL, *out = NULL;
-    uint32_t x, y;
+    g_autofree uint8_t *in = NULL, *cin = NULL, *out = NULL;
+    g_autofree uint32_t *hist = g_new0(uint32_t, 3 * 256), *sum = NULL;
+    uint32_t x, y, sx, sy, n;
 
     if (!pentax_ahip_cap) {
         return;
     }
     in = g_malloc(w1 ?: 1);
+    cin = g_malloc(w1 + 1);                    /* CbCr pairs, odd w1 */
+    sum = g_new(uint32_t, w1 ?: 1);
     out = g_malloc(w ?: 1);
-    for (y = 0; w1 && h1 && w <= 4096 && w1 <= 8192 && y < h; y++) {
-        PENTAX_RD(PENTAX_IZA(0x264) + (hwaddr)(y * h1 / h) *
-                  PENTAX_IZA(0x250), in, w1);
+    for (y = 0; w1 >= w && h1 >= h && w <= 4096 && w1 <= 8192 && y < h; y++) {
+        uint32_t sy0 = y * h1 / h, sy1 = (y + 1) * h1 / h;
+
+        memset(sum, 0, w1 * 4);                 /* box filter */
+        for (sy = sy0; sy < sy1; sy++) {
+            PENTAX_RD(PENTAX_IZA(0x264) + (hwaddr)sy * PENTAX_IZA(0x250),
+                      in, w1);
+            for (x = 0; x < w1; x++) {
+                sum[x] += in[x];
+            }
+        }
+        PENTAX_RD(PENTAX_IZA(0x268) + (hwaddr)sy0 * PENTAX_IZA(0x254), cin,
+                  w1);
         for (x = 0; x < w; x++) {
-            out[x] = in[x * w1 / w];
+            uint32_t sx0 = x * w1 / w, sx1 = (x + 1) * w1 / w, t = 0;
+
+            for (sx = sx0; sx < sx1; sx++) {
+                t += sum[sx];
+            }
+            n = (sx1 - sx0) * (sy1 - sy0);
+            out[x] = (t + n / 2) / n;
+            if (!(x & 1) && !(y & 1) && y / 2 + 1 < h / 2) {   /* half size */
+                hist[out[x]]++;
+                hist[256 + cin[sx0 & ~1]]++;
+                hist[512 + cin[sx0 | 1]]++;
+            }
         }
         PENTAX_WR(PENTAX_W20(0x24140458) + (hwaddr)y * w, out, w);
     }
+    for (x = 0; x < 3 * 256; x++) {
+        hist[x] = cpu_to_le32(hist[x]);
+    }
+    PENTAX_WR(PENTAX_W20(0x24140448), hist, 3 * 256 * 4);
     pentax_ahip_cap = false;
     pentax_ahip_st |= 0x100000;
     pentax_ahip_update();
