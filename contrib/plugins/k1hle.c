@@ -125,6 +125,19 @@
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
+ *    BID, KP only: the viewfinder AE sensor runs only with a non-zero
+ *    board ID. AeSensorService's gates FUN_4066361c / FUN_40663600 (its
+ *    start FUN_4066b958 and VSYNC wait FUN_40663648), FUN_409ceaf0,
+ *    AeSensorControl's FUN_40936760 (+0xC, "VALID_AE_SENSEOR_FUNC_CALL")
+ *    and AeSensorExposureService's +0x1A0 (FUN_409d3e8c) all call
+ *    FUN_408f66dc; for those five call sites (aes_lr) it returns 1, for
+ *    every other caller the board's 0. With 0 the service never started
+ *    and the viewfinder P / Tv / Av readouts stayed blank. ponytail: the
+ *    ID a real KP reads is unknown, and a non-zero ID everywhere also
+ *    turns on the mirror / shutter paths (CaptureBayer and LV +0x17E),
+ *    the port set-up per ID (FUN_40313a3c) and more, which the board
+ *    does not model; upgrade: the GPIO straps (0xD000202C b4/b3,
+ *    0xD0002028 b1/b0) once those paths are.
  * Args: dir=HOSTDIR (holds A/ as written by respkg.py), drives=A (letters
  *       served from HOSTDIR), sric=0 / markers=0 to disable jobs 2 / 3,
  *       model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching the
@@ -141,7 +154,8 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
-       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, ATICK, APO, SRDT, CAPT,
+       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, ATICK, APO, SRDT, BID,
+       CAPT,
        LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
@@ -155,7 +169,8 @@ static const uint64_t fnpcs[2][NFN] = {
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
       0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [WAIT] = 0x40741154,
-      [APO] = 0x404a8290, [SRDT] = 0x405ee970, [CAPT] = 0x40932ca8,
+      [APO] = 0x404a8290, [SRDT] = 0x405ee970, [BID] = 0x408f66dc,
+      [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
 };
 /*
@@ -166,11 +181,12 @@ static const uint64_t fnpcs[2][NFN] = {
  * and lens Av (job 7).
  */
 static const struct {
-    uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav;
+    uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav, aes_lr[5];
 } mdls[2] = {
     { 0x40261a68, 0x3b, 0x4055c5a0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10,
       0x08, 0x88 },
-    { 0x40354e1c, 0x38, 0x40635518, { 0 }, 0x44, 0x48, 0x0c, 0x84 },
+    { 0x40354e1c, 0x38, 0x40635518, { 0 }, 0x44, 0x48, 0x0c, 0x84,
+      { 0x4066360c, 0x40663634, 0x409ceafc, 0x4093676c, 0x409d4058 } },
 };
 static const uint64_t *fnpc = fnpcs[0];
 static int mdl;
@@ -340,6 +356,15 @@ static void hit(unsigned int vcpu, void *ud)
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             iso);
         qemu_plugin_outs(s);
+        return;
+    }
+    if (fn == BID) {
+        for (unsigned i = 0; i < G_N_ELEMENTS(mdls[0].aes_lr); i++) {
+            if (rd(4) == mdls[mdl].aes_lr[i]) {
+                ret(1);                 /* KP: the AE sensor is fitted */
+                return;
+            }
+        }
         return;
     }
     if (fn == SRDT) {
