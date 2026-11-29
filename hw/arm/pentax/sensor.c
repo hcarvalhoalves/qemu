@@ -935,6 +935,9 @@ static void pentax_raw_cell(int cx, int nx, int cy, int ny, int step,
         for (s = 0; s < 4; s++) {
             win[s] = lrint(pentax_lv_win[s] * (s & 1 ? g->ch : g->cw) / 2);
         }
+        /* the matrix is guest data: keep the window inside the frame */
+        win[0] = MIN(MAX(win[0], 0), g->cw / 2 - 1);
+        win[1] = MIN(MAX(win[1], 0), g->ch / 2 - 1);
         win[2] = MAX(MIN(win[2], g->cw / 2 - win[0]), 1);
         win[3] = MAX(MIN(win[3], g->ch / 2 - win[1]), 1);
     }
