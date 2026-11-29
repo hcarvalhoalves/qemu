@@ -111,6 +111,7 @@ typedef struct PentaxBody {
     bool sric_cs_pullup;                /* SRIC CS high until first driven */
     bool lv_exiu_pulse;                 /* EXIU ch 30 pulse per LV frame */
     bool jpeg_rate_size;                /* rate passes use +0x1C/+0x18 size */
+    bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */
     PentaxCis cis;
 } PentaxBody;
 
@@ -162,7 +163,9 @@ void pentax_io_init(void);
 bool pentax_mcu_selected(void);
 uint8_t pentax_mcu_xfer(uint8_t out);
 uint8_t pentax_dpu_xfer(uint8_t out);
-void pentax_exiu_ppu_pulse(void);
+#define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
+#define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
+void pentax_exiu_pulse(int ch);
 void pentax_kbd_init(void);
 
 /* nand.c: Denali NAND, DMA ch0 */

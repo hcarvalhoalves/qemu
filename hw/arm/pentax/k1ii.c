@@ -78,6 +78,8 @@ static const PentaxBody k1ii_body = {
      */
     .cis = { PENTAX_CIS_GPIO, 0xD000203C, 0xD0002028, 7, 2, 3, 0x02, 1,
              { 6, 7, 6 }, { 2, 3, 4 }, { 0x22, 0x23, 4 }, 1, 1, 1404, 11881 },
+    /* the viewfinder AE sensor's AFE takes the SPI unit (sensor.c) */
+    .ae_afe_spi = true,
 };
 
 static void k1ii_init(MachineState *machine)

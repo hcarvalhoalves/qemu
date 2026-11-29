@@ -60,28 +60,30 @@ static struct {
  * +0 EIMASK (1 = masked), +8 EIREQSTA, +0xC EIRAWREQSTA, +0x10 EIREQCLR
  * (write 1 clears; B ORs the read value in, so it reads 0), +0x14 EILVL
  * (1 = high/rising), +0x18 EIEDG (1 = edge). ch n -> GIC 0xAC + n (n < 20),
- * 0xD0 + n - 20. Reset: all masked (likely; B and A only ever clear the
- * bits they use, 0x402c1bcc / 0x40017934). ponytail: only ch 0x11 (Sshs)
- * and ch 30 (pulsed, below) have a wire. */
+ * 0xBC + n (n >= 24: ch 0x18 -> 0xD4, ch 30 -> 0xDA; 20-23 not seen).
+ * Reset: all masked (likely; B and A only ever clear the bits they use,
+ * 0x402c1bcc / 0x40017934). ponytail: only ch 0x11 (Sshs) and the pulsed
+ * ch 0x18 (AE-sensor VSYNC, sensor.c) and ch 30 (the sensor-side "process
+ * done" line at each LV frame end on the bodies that wait for it,
+ * PentaxBody.lv_exiu_pulse) have a wire. */
 #define PENTAX_EXIU_SSHS 0x11
-/*
- * ch 30 (GIC 0xDA) is the sensor-side "process done" line, pulsed at each
- * LV frame end on the bodies that wait for it (PentaxBody.lv_exiu_pulse).
- */
-#define PENTAX_EXIU_PPU 30
 static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
 
 static void pentax_exiu_update(void)
 {
-    qemu_set_irq(pentax_irq(0xAC + PENTAX_EXIU_SSHS),
-                 (pentax_exiu_raw & ~pentax_exiu[0]) >> PENTAX_EXIU_SSHS & 1);
-    qemu_set_irq(pentax_irq(0xD0 + PENTAX_EXIU_PPU - 20),
-                 (pentax_exiu_raw & ~pentax_exiu[0]) >> PENTAX_EXIU_PPU & 1);
+    static const uint8_t ch[] = { PENTAX_EXIU_SSHS, PENTAX_EXIU_AE,
+                                  PENTAX_EXIU_PPU };
+
+    for (int i = 0; i < ARRAY_SIZE(ch); i++) {
+        qemu_set_irq(pentax_irq(ch[i] < 20 ? 0xAC + ch[i] : 0xBC + ch[i]),
+                     (pentax_exiu_raw & ~pentax_exiu[0]) >> ch[i] & 1);
+    }
 }
 
-void pentax_exiu_ppu_pulse(void)
+/* an edge on EXIU channel ch (latched until EIREQCLR) */
+void pentax_exiu_pulse(int ch)
 {
-    pentax_exiu_raw |= 1u << PENTAX_EXIU_PPU;
+    pentax_exiu_raw |= 1u << ch;
     pentax_exiu_update();
 }
 
