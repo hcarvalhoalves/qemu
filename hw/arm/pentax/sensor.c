@@ -1361,7 +1361,6 @@ static void pentax_aes_frame(void)
  * INF (a shot's AEMeteringSegments come out the scene's way round).
  */
 static uint8_t pentax_aewd[12 + 4 * 46 * 64];
-static uint32_t pentax_aewd_off;
 
 static void pentax_aewd_frame(void)
 {
@@ -1479,55 +1478,86 @@ static void pentax_vd_tick(void *opaque)
  * 0x41011880[0x98] = 0x40219f54 -> FUN_405cd77c -> status 8 -> 0x1200001 to
  * the waiter FUN_4051a43c). A completion before status 4 leaves the entry
  * stuck (PPU_*_REG TIMEOUT, 1 s each). A CONFB write sets IRQ = SS != 0.
- * ponytail: the PPU answers every SPI frame with zeros, except the body's
- * PentaxBody.ppu replies, and its 0xDA line (EXIU ch 30) is only pulsed
- * (PentaxBody.lv_exiu_pulse); add a register file (store writes, return
- * them on reads) if another PPU status read starts to matter.
+ * The PPU keeps a register file: writes are stored and read back, under
+ * the body's PentaxBody.ppu replies and the KP's AE wave detection.
+ * ponytail: no register has a side effect (status bits, write-1-to-clear,
+ * start bits that self-clear); add one to PentaxBody.ppu when a status
+ * read starts to matter. Its 0xDA line (EXIU ch 30) is only pulsed at the
+ * KP's LV frame ends (PentaxBody.lv_exiu_pulse).
  */
 static uint8_t *pentax_ppu_ch;            /* HDMAC1 ch1 CONFA, io-2c window */
 
 /*
- * The frames are a header (ch2 TX, 8 bytes: 01 01 = read, 00 00 = write,
- * then the register address LE; KP FUN_405c29e0) and, for a read, a data
- * phase whose reply is the value: the body's PentaxBody.ppu entries, zeros
- * for every other register.
- * The HDMAC advances ch1's destination and ch2's source by each frame
- * (inferred): a read's data phase re-arms only the counts, and its reply
- * is copied from rxbuf + 8 (FUN_405c1d74 at 0x405c1de8). Before, every
- * phase wrote at rxbuf, so a non-zero reply was never seen. Deliberately
- * ungated: the K-1 II's screens and capture are byte-identical with it.
+ * A request is a header (8 bytes: 00 00 = write, 01 01 = read, then the
+ * register address LE and 00 00; KP FUN_405c29e0) and its data: a write
+ * sends both in one transfer, a read sends the header alone and then a
+ * data phase whose reply is the value. The driver splits a request into
+ * transfers of at most 0x80 bytes (FUN_405cd318, FUN_405cd670); a
+ * continuation re-arms only the counts, so ch2's source still points
+ * past the last transfer, while a new request programs it afresh.
+ * The HDMAC advances ch1's destination and ch2's source by each transfer
+ * (inferred): a read's reply is copied from rxbuf + 8 (FUN_405c1d74 at
+ * 0x405c1de8).
  */
-static uint32_t pentax_ppu_rd;            /* register of the last read header */
+static uint8_t pentax_ppu_reg[0x40000];   /* register file, byte addressed */
+static uint32_t pentax_ppu_next;          /* ch2 source after the last one */
+static uint32_t pentax_ppu_rd;            /* register of the last read */
+static uint32_t pentax_ppu_cur;           /* next register of the request */
+static bool pentax_ppu_wr;                /* the request is a write */
 
 static void pentax_ppu_done(void)
 {
-    uint8_t *c = pentax_ppu_ch, tx[6];
-    uint32_t n = (ldl_le_p(c) & 0xFFFF) + 1;
+    uint8_t *c = pentax_ppu_ch;
+    uint32_t n = (ldl_le_p(c) & 0xFFFF) + 1, src = ldl_le_p(c + 0x18);
+    g_autofree uint8_t *tx = g_malloc0(n);
     g_autofree uint8_t *z = g_malloc0(n);
+    uint32_t off = 0, cur;
     int i;
 
-    PENTAX_RD(ldl_le_p(c + 0x18), tx, 6);         /* ch2 source */
-    if (n == 8) {
-        pentax_ppu_rd = tx[0] == 1 && tx[1] == 1 ? ldl_le_p(tx + 2) : 0;
-        pentax_aewd_off = 0;
-    } else if (pentax_body->ae_ppu_wd && pentax_ppu_rd == 0x20000) {
-        uint32_t m = MIN(n, sizeof(pentax_aewd) - pentax_aewd_off);
+    PENTAX_RD(src, tx, n);
+    if (src != pentax_ppu_next && n >= 8) {         /* a new request */
+        pentax_ppu_wr = !tx[0];
+        pentax_ppu_cur = ldl_le_p(tx + 2);
+        if (!pentax_ppu_wr) {
+            pentax_ppu_rd = pentax_ppu_cur;
+        }
+        off = 8;
+    }
+    cur = pentax_ppu_cur;
+    if (pentax_ppu_wr) {
+        for (i = off; i < n; i++, cur++) {
+            if (cur < sizeof(pentax_ppu_reg)) {
+                pentax_ppu_reg[cur] = tx[i];
+            }
+        }
+    } else if (!off) {                              /* a read's data phase */
+        uint32_t a = pentax_ppu_rd;
 
-        memcpy(z, pentax_aewd + pentax_aewd_off, m);   /* AE wave detect */
-        pentax_aewd_off += m;
-    } else {
-        for (i = 0; i < pentax_body->nppu; i++) {
+        for (i = 0; i < n; i++) {
+            z[i] = cur + i < sizeof(pentax_ppu_reg) ?
+                   pentax_ppu_reg[cur + i] : 0;
+        }
+        if (pentax_body->ae_ppu_wd && a == 0x20000) {
+            uint32_t o = MIN(cur - a, sizeof(pentax_aewd));
+
+            memset(z, 0, n);
+            memcpy(z, pentax_aewd + o, MIN(n, sizeof(pentax_aewd) - o));
+        }
+        for (i = 0; i < pentax_body->nppu && cur == a; i++) {
             const PentaxPpuReply *r = &pentax_body->ppu[i];
 
-            if (r->reg == pentax_ppu_rd && n >= r->nmin && n <= r->nmax) {
+            if (r->reg == a && n >= r->nmin && n <= r->nmax) {
+                memset(z, 0, n);
                 memcpy(z, r->data, MIN(r->len, n));
                 break;
             }
         }
+        cur += n;
     }
+    pentax_ppu_cur = cur;
     PENTAX_WR(ldl_le_p(c + 0xC), z, n);
     stl_le_p(c + 0xC, ldl_le_p(c + 0xC) + n);       /* addresses advance */
-    stl_le_p(c + 0x18, ldl_le_p(c + 0x18) + n);
+    stl_le_p(c + 0x18, pentax_ppu_next = src + n);
     for (i = 0; i < 0x20; i += 0x10) {
         stl_le_p(c + i, ldl_le_p(c + i) & 0x7FFFFFFF);
         stl_le_p(c + i + 4, (ldl_le_p(c + i + 4) & ~0x70000u) | 0x50000);
