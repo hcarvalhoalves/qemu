@@ -127,7 +127,9 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * re-drove 0x17 pulses for ever); 0x201 is the idle level, so a channel
  * drives by the fraction of time it is not at it; ch1 (direction 1) moves
  * the lens towards the closest-focus end; the encoder is on the motor, so
- * the lens follows it through AF_BACKLASH pulses of dead band.
+ * the lens follows it through AF_BACKLASH pulses of dead band. PWM
+ * control is the MB91-style PCN (bit 15 CNTE, 14 STGR, 13 MDSE, 9 PGMS,
+ * 5 IREN, 4 IRQF, 3-2 IRS, 0 OSEL): with IRS 0 a trigger sets IRQF.
  * INF: without inertia the motor stopped dead on the brake: no edge followed
  * the end of a drive, so AfMotor never ended it (PWM_DRIVE_ERROR, AF-S
  * stuck mid-way); without edges between register accesses the stall clock
@@ -429,6 +431,10 @@ void pentax_af_wr(hwaddr pa)
     }
     if (!af_tm) {
         af_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_fire, NULL);
+    }
+    if ((pa == 0x2C01201C || pa == 0x2C01202C) &&
+        (R(pa) & 0xC000) == 0xC000) {
+        W(pa, R(pa) | 0x10);            /* PWM trigger: IRQF (IRS 0) */
     }
     if (af_udc_wr(&af_udc[i], pa & ~3ULL) && !i) {     /* a readout starts */
         static double seen = NAN;           /* lens, subject last logged */
