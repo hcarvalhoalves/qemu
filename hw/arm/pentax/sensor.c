@@ -600,7 +600,18 @@ static bool pentax_develop(void)
     uint32_t ww = PENTAX_W20(0x20061140) & 0x1FFF;
     uint32_t wh = PENTAX_W20(0x20061144) & 0x1FFF;
     uint32_t ctl = PENTAX_W20(0x20061204), sh = PENTAX_W20(0x20045018) & 0xF;
-    int ofs = sextract32(PENTAX_W20(0x20041A04), 0, 11), c, x, y, i;
+    /*
+     * PZSFTA2, the offset after the ELF filter: -16 (the file's black 64
+     * >> 2) up to ISO 800, -32 at ISO 1600, -64 at ISO 3200 (FACT, develop
+     * log): the real black doubles with the ISO above 800 (INF: a PRO
+     * digital gain that scales the black too), while the board's readout
+     * keeps the file's black. Taking 64 off cut every sample by 48: R, the
+     * lowest in daylight, went to 0 and the picture blue. ponytail: never
+     * subtract more than the file's black.
+     */
+    int ofs0 = sextract32(PENTAX_W20(0x20041A04), 0, 11);
+    int ofs = MAX(ofs0, -(64 >> MIN(PENTAX_W20(0x20045018) & 0xF, 6)));
+    int c, x, y, i;
     uint32_t cs = PENTAX_W20(0x20061104) >> 16 & 3, xo = cs == 1 || cs == 2;
     uint32_t yo = cs == 1 || cs == 3, wbr = PENTAX_W20(0x2006004C);
     uint32_t wbg = PENTAX_W20(0x20060050), lv0 = PENTAX_W20(0x20060054);
@@ -654,9 +665,11 @@ static bool pentax_develop(void)
     }
     /* set.sh waits on this line; EE/CLPF: the unmodelled stages' controls */
     qemu_log("pentax: sensor-raw: develop %ux%u+%u+%u YWCTL %x "
-             "EE %x/%x CLPF %x\n", ww, wh, hs, vs, ctl,
+             "EE %x/%x CLPF %x PZSFTA2 %d WB %x/%x OFS %x/%x LV %x/%x\n",
+             ww, wh, hs, vs, ctl,
              PENTAX_W20(0x20060900), PENTAX_W20(0x20060980),
-             PENTAX_W20(0x20060BA0));
+             PENTAX_W20(0x20060BA0), ofs0, wbr, wbg, PENTAX_W20(0x20060040),
+             PENTAX_W20(0x20060044), lv0, lv1);
     yl = g_malloc(8192);
     cl = g_malloc(8192);
     if (ctl & 1) {                                              /* YW0 */
