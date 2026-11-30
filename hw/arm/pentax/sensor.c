@@ -1645,8 +1645,8 @@ static void pentax_ahip_frame(void)
                 sum[x] += in[x];
             }
         }
-        PENTAX_RD(PENTAX_IZA(0x268) + (hwaddr)sy0 * PENTAX_IZA(0x254), cin,
-                  w1);
+        PENTAX_RD(PENTAX_IZA(0x268) + (hwaddr)(sy0 / 2) * PENTAX_IZA(0x254),
+                  cin, w1);                     /* NV12: a CbCr row per 2 */
         for (x = 0; x < w; x++) {
             uint32_t sx0 = x * w1 / w, sx1 = (x + 1) * w1 / w, t = 0;
 
