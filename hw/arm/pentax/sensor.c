@@ -485,8 +485,11 @@ static void pentax_sraw_readout(int n)
  *    720 there); rows = (PDIVSIZ - 1) x 1024 / VRSZ (INF: gives the 480
  *    the preview encode reads, KP 481; the C plane is 704 lines below Y,
  *    so no overlap).
- * ponytail: bilinear demosaic (ADIP ignored); no ELF NR, edge enhancement,
- * luma NR, colour LPF, chroma suppress, multi-axis colour (identity, FACT),
+ * ponytail: bilinear demosaic (ADIP ignored); no ELF NR, edge enhancement
+ * (EE1 0x20060900 / EE2 0x20060980, enable bit 0 each; gain curves 0x80 x
+ * u16 at 0x24124C00 / 0x24125400, scaled by the Sharpness setting, FACT:
+ * FUN_4022f97c), luma NR, colour LPF (0x20060BA0 bit 0), chroma suppress
+ * (the SPR engine, in place), multi-axis colour (identity, FACT),
  * deknee or the gamma fine-step tables
  * 0x24122400..; YW0/YW1 4:2:2 only, YW2 not written. Add a stage when a
  * setting visibly needs it. Strips wider than 8192 or windows outside the
@@ -646,8 +649,11 @@ static bool pentax_develop(void)
     for (i = 0; i < nt; i++) {
         g_thread_join(th[i]);
     }
-    qemu_log("pentax: sensor-raw: develop %ux%u+%u+%u YWCTL %x\n",
-             ww, wh, hs, vs, ctl);         /* set.sh waits on this line */
+    /* set.sh waits on this line; EE/CLPF: the unmodelled stages' controls */
+    qemu_log("pentax: sensor-raw: develop %ux%u+%u+%u YWCTL %x "
+             "EE %x/%x CLPF %x\n", ww, wh, hs, vs, ctl,
+             PENTAX_W20(0x20060900), PENTAX_W20(0x20060980),
+             PENTAX_W20(0x20060BA0));
     yl = g_malloc(8192);
     cl = g_malloc(8192);
     if (ctl & 1) {                                              /* YW0 */
