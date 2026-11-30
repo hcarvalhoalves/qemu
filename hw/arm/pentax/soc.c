@@ -5,6 +5,7 @@
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/log.h"
 #include "chardev/char-fe.h"
 #include "system/system.h"
 #include "pentax.h"
@@ -546,7 +547,9 @@ static void pentax_uart_init(void)
  * bytes = 30 ms); record buffers get silence (zeros). End: SS (CONFB
  * 18-16) = 5, EB clears, SRC / DST advance unless fixed (FS 27 / FD 26),
  * the IRQ rises with CI; a CONFB write sets it to SS != 0 (as HDMAC1 for
- * the PPU, sensor.c).
+ * the PPU, sensor.c). Each play transfer prints a `pentax-audio:` line
+ * (FACT: the AF beep, AudioService FUN_40505D94 category 1 -> AudioDriver
+ * FUN_408BCFA8, is one transfer of 0x4380 bytes).
  * ponytail: no microphone, no AudioMacro registers or rate; upgrade with
  * a host audio source if sound in the file matters.
  */
@@ -605,6 +608,13 @@ static void pentax_aud_wr(hwaddr pa, uint64_t val)
                                        (void *)(intptr_t)n);
     }
     if (!(pa & 0xF) && (val & 0x80000000)) {
+        if (is & 1) {   /* play: the only audible output (e.g. the AF beep) */
+            qemu_log("pentax-audio: %.3f s play %u bytes (%u ms) from "
+                     "0x%08x\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                     pentax_aud_len(c),
+                     pentax_aud_len(c) * 1000 / PENTAX_AUD_BPS,
+                     ldl_le_p(c + 8));
+        }
         timer_mod(pentax_aud_t[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   muldiv64(pentax_aud_len(c), NANOSECONDS_PER_SECOND,
                            PENTAX_AUD_BPS));
