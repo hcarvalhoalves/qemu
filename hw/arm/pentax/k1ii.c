@@ -80,6 +80,7 @@ static const PentaxBody k1ii_body = {
     .mcu = k1ii_mcu, .nmcu = ARRAY_SIZE(k1ii_mcu),
     .ppu = k1ii_ppu, .nppu = ARRAY_SIZE(k1ii_ppu),
     .sric = true,
+    .lcd_focus = 1 * 72 + 6 * 8 + 7 + 1,    /* frame 1 byte 6 bit 7 */
     /*
      * No timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
      * before any ch2 traffic, no LV EXIU pulse; the JPEG rate passes also

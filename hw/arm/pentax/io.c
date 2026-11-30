@@ -564,6 +564,55 @@ uint8_t pentax_lens_xfer(uint8_t out)
            0xFF : pentax_lens_rom[pentax_lens_pos++];
 }
 
+/*
+ * ---- A's segment LCD (K-1 II, PentaxBody.lcd_focus) ----------------------
+ * StatusLcdDriver (FUN_400205cc) bit-bangs a CCB-style serial LCD driver:
+ * data GPIO 0xD0002034 bit 7, clock bit 6 (sampled on the rising edge, LSB
+ * first), CE = DPU reg 4 bit 2. With CE low it sends the address 0x41, then
+ * with CE high one 72-bit frame (7 segment bytes, a 0, a trailer whose bits
+ * 6-7 = 0, 2, 1, 3 name the frame 0-3); CE falling latches it. The image
+ * (27 bytes at driver +0x10) goes to the frames in order (FUN_4002099c), so
+ * its byte 13 bit 7, which AfAccessor FUN_40029AE0 sets while in focus (also
+ * StatusLcdDisplay's copy, 0x0D80 at 0x40111BE0), is frame 1 byte 6 bit 7.
+ * A change of that bit logs a pentax-vf: line (F: on with the AF beep, off
+ * when the half-press ends). Frames 2-3 change about 8 times a second.
+ * ponytail: no picture of the panels; the rest of the segment map is not
+ * traced.
+ */
+static uint8_t pentax_lcd_in[9], pentax_lcd_fr[4][9];
+static unsigned pentax_lcd_n;
+static uint32_t pentax_lcd_gpio;
+
+static void pentax_lcd_clk(uint32_t v)
+{
+    if (~pentax_lcd_gpio & v & 0x40 && pentax_lcd_n < 72) {
+        pentax_lcd_in[pentax_lcd_n / 8] |= (v >> 7 & 1) << (pentax_lcd_n % 8);
+        pentax_lcd_n++;
+    }
+    pentax_lcd_gpio = v;
+}
+
+static void pentax_lcd_ce(bool rise)
+{
+    unsigned dd = pentax_lcd_in[8] >> 6, f = (dd & 1) << 1 | dd >> 1;
+    unsigned fb = pentax_body->lcd_focus - 1;
+    bool was;
+
+    if (rise || pentax_lcd_n != 72 ||
+        !memcmp(pentax_lcd_fr[f], pentax_lcd_in, 9)) {
+        goto out;
+    }
+    was = pentax_lcd_fr[fb / 72][fb % 72 / 8] >> (fb % 8) & 1;
+    memcpy(pentax_lcd_fr[f], pentax_lcd_in, 9);
+    if (was != (pentax_lcd_fr[fb / 72][fb % 72 / 8] >> (fb % 8) & 1)) {
+        qemu_log("pentax-vf: %.3f s in focus %s\n", qemu_clock_get_ns(
+                 QEMU_CLOCK_VIRTUAL) / 1e9, was ? "off" : "on");
+    }
+out:
+    memset(pentax_lcd_in, 0, sizeof(pentax_lcd_in));
+    pentax_lcd_n = 0;
+}
+
 uint8_t pentax_dpu_xfer(uint8_t out)
 {
     unsigned r = pentax_dpu_cmd & 0x1f;
@@ -575,6 +624,10 @@ uint8_t pentax_dpu_xfer(uint8_t out)
     if (pentax_dpu_cmd & 0x80) {
         if (r == 0x18 && pentax_dpu_regs[r] & ~out & 0x10) {
             pentax_lens_pos = 0;                /* RES falls */
+        }
+        if (r == 4 && pentax_body->lcd_focus &&
+            (pentax_dpu_regs[r] ^ out) & 0x04) {
+            pentax_lcd_ce(out & 0x04);
         }
         pentax_dpu_regs[r] = out;
         return 0;
@@ -743,6 +796,9 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
     if ((pa & ~3ULL) == 0xD0002038 &&
         ((cs0 ^ PENTAX_GPIO(0xD0002038)) & 0x04)) {
         pentax_dpu_pos = 0;             /* DPU chip select edge */
+    }
+    if (pa == 0xD0002034 && pentax_body->lcd_focus) {
+        pentax_lcd_clk(val);
     }
     if ((pa & ~3ULL) == 0xD0002044) {
         pentax_m100_pos = 0;            /* M100 chip select */
