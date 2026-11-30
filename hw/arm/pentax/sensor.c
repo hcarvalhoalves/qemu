@@ -1594,7 +1594,7 @@ static uint32_t pentax_ahip_step(int k)
  * running sum of votes drops below a threshold. Corners per type
  * {coefficient, row in H, in H/2, column in W, in W/2} from (x, y), out of
  * the weak functions: 9-13 two- and three-rectangle and checkerboard
- * features, 17-22 four-rectangle ones.
+ * features, 17 and 18 two rectangles, 19-22 four.
  * ponytail: stage 0 only (the 60 MCT weaks of stage 1 and the brightness
  * LUT are left to the library's own check), upright and frontal only, the
  * whole frame (not the +0x1C-0x30 windows), a stride of 1/16 of the side
