@@ -49,8 +49,17 @@
  * without requesting them (no TX in that window, verified), so the MCU
  * pushes them when the handshake ends. Requests (FUN_4032c0e4, table
  * 0x40a52d9c) are cmd-only frames answered with the same cmd.
- * ponytail: instant MCU; byte mode (block size 1, FUN_402926f0 first branch)
- * and B's other commands (0x01/0x05/0x06/...) are not answered.
+ * B's own commands 0x01 (8 bytes, DspStateToCpuService), 0x05 (5) and
+ * 0x06 (64 bytes, five segments, CpuSilcdControlInformationService, likely
+ * the top LCD) get an empty frame of the same cmd once the last segment is in
+ * (B's RX table 0x40a52a7a gives them length 0, TX table 0x40a52ac6 the
+ * lengths; B registers RX handlers for 1/5/6, seen at 0x4124db18). 0x02
+ * (2 bytes) and 0x04/0x07 have no RX entry and get none. The KP has the
+ * same tables (0x40aa80ca / 0x40aa811e).
+ * Byte mode (block size 1, FUN_402926f0 first branch) is not modelled: B's
+ * only mode setter (FUN_4025a440, from the CpuCommS task FUN_403ab93c) picks
+ * mode 1 (16 bytes) before the handshake, so it is never used (K-1 II).
+ * ponytail: instant MCU; the top-LCD image in 0x06 is not decoded.
  */
 #define PENTAX_MCU_Q 32
 static struct {
@@ -226,14 +235,15 @@ static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
  */
 uint8_t pentax_mcu_sw[5] = { 0xFF, 0xFE, 0x00, 0x00, 0x00 };
 
-static void pentax_mcu_info(uint8_t cmd)
+/* reply to cmd once segment seg of B's frame is in (pushes: seg 0) */
+static void pentax_mcu_info(uint8_t cmd, uint8_t seg)
 {
     static const uint8_t zero[39];
     const PentaxMcuReply *tab = pentax_body->mcu;
     int i;
 
     for (i = 0; i < pentax_body->nmcu; i++) {
-        if (tab[i].cmd == cmd) {
+        if (tab[i].cmd == cmd && seg == (MAX(tab[i].tx, 1) - 1) / 13) {
             pentax_mcu_send(cmd, cmd == 0x41 ? pentax_mcu_sw : zero,
                             tab[i].len);
         }
@@ -367,9 +377,9 @@ static void pentax_ap_start(void)
 static void pentax_mcu_gpio(uint32_t old, uint32_t new)
 {
     if ((old & ~new) & 0x40) {          /* Mtos fell: handshake done */
-        pentax_mcu_info(0x58);
-        pentax_mcu_info(0x4E);
-        pentax_mcu_info(0x41);
+        pentax_mcu_info(0x58, 0);
+        pentax_mcu_info(0x4E, 0);
+        pentax_mcu_info(0x41, 0);
     }
     if ((~old & new) & 0x20) {          /* Mshs rose: busy with a frame */
         pentax_mcu_sshs(false);
@@ -380,7 +390,7 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
                 pentax_mcu.qh = (pentax_mcu.qh + 1) % PENTAX_MCU_Q;
                 pentax_mcu.qn--;
             }
-            pentax_mcu_info(pentax_mcu.rx[0]);
+            pentax_mcu_info(pentax_mcu.rx[0], pentax_mcu.rx[1]);
             if (pentax_mcu.rx[0] == 0x07) {
                 /*
                  * Aperture command 7 also starts the 0xD0002038 b7 ack.
@@ -754,7 +764,7 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
         pentax_key(&pentax_body->keys[i], q, down);
     }
     if (pentax_mcu_sw[0] != sw0) {  /* sub-MCU switch: push a CpuSwitch frame */
-        pentax_mcu_info(0x41);
+        pentax_mcu_info(0x41, 0);
         if (!(PENTAX_GPIO(0xD000202C) & 0x20)) {
             pentax_mcu_sshs(true);                /* poll me */
         }
