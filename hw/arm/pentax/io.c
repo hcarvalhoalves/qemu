@@ -380,6 +380,31 @@ static void pentax_ap_start(void)
     pentax_ap_cpu = current_cpu;
 }
 
+/*
+ * Sub-MCU command 7 is B's SendApertureControlInfo(value, mode)
+ * (FUN_405fe714, K-1 II), the body's aperture lever drive: frame byte 2 is
+ * the value, byte 3 the mode. Value 0xFF with mode 2 opens the aperture
+ * (LV start, after a still; FUN_4057fd08 turns a value of 0 into 0xFF);
+ * otherwise the value is the stop-down from the release recipe
+ * (CLensService +0x138), seen 0x20 at F8 and 0x24 at F9.51. A lens whose
+ * LensInfo item 0x13 is set (FUN_402768f0) gets the aperture over the lens
+ * link instead (FUN_4027693c), never command 7. Logged on each change.
+ * ponytail: logged only, the lens takes no position from it; k1hle skips
+ * the release drive task, so a still sends none (upgrade: run that task,
+ * map the value to an f-number, use it for the still).
+ */
+static void pentax_lens_aperture(const uint8_t *rx)
+{
+    static uint16_t last = 0xFFFF;
+    uint16_t v = rx[2] << 8 | rx[3];
+
+    if (v != last) {
+        last = v;
+        qemu_log("pentax-lens: %.3f s aperture value %02x mode %u\n",
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, rx[2], rx[3]);
+    }
+}
+
 static void pentax_mcu_gpio(uint32_t old, uint32_t new)
 {
     if ((old & ~new) & 0x40) {          /* Mtos fell: handshake done */
@@ -412,6 +437,7 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
                  * never cleared and LV could not be left.
                  */
                 pentax_ap_start();
+                pentax_lens_aperture(pentax_mcu.rx);
             }
         }
         pentax_mcu.pos = 0;
