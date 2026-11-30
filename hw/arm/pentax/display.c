@@ -434,6 +434,38 @@ static void pentax_iza_run(void)
                             PENTAX_IZA(0x254), f == 4 ? w1 : w1 / 2, h1 / c1,
                             2, 0);
         }
+    } else if (PENTAX_IZA(0xA0C) &&
+               (PENTAX_IZA(0x240) >> 8 & 0xF) == 1) {   /* Csc0 -> RGB */
+        /*
+         * Playback's RGB histogram (FUN_402af6b0, msg 0x708001): 1DLoader0
+         * + Store2 + Csc0 (slot 0x20080A00, list at +0xC), port 0 YCbCr
+         * (format 0, 4:2:2) -> port 1 format 1, 3 bytes a pixel; XCH mode 3
+         * then bins bytes 0/1/2 (masks 0x90/0x48/0x24000000), which the GUI
+         * draws as R, G, B. The firmware's matrix (0x40AE84A4, 4.12, rows
+         * G, B, R) is JFIF full range.
+         */
+        int c0 = (PENTAX_IZA(0x200) >> 8 & 0xF) == 2 ||
+                 (PENTAX_IZA(0x200) >> 8 & 0xF) == 5 ? 2 : 1;
+        g_autofree uint8_t *yr = g_malloc(w1 + 2), *cr = g_malloc(w1 + 2);
+        g_autofree uint8_t *out = g_malloc(w1 * 3 + 1);
+        int x;
+
+        for (y = 0; w1 <= 8192 && y < h1; y++) {
+            PENTAX_RD(PENTAX_IZA(0x224) + y * PENTAX_IZA(0x210), yr, w1);
+            PENTAX_RD(PENTAX_IZA(0x228) + y / c0 * PENTAX_IZA(0x214), cr,
+                      w1 & ~1);
+            for (x = 0; x < w1; x++) {
+                int l = yr[x] << 12, cb = cr[x & ~1] - 128;
+                int cv = cr[x | 1] - 128;
+
+                out[3 * x] = MIN(MAX((l + 5743 * cv + 2048) >> 12, 0), 255);
+                out[3 * x + 1] = MIN(MAX((l - 1410 * cb - 2925 * cv + 2048)
+                                         >> 12, 0), 255);
+                out[3 * x + 2] = MIN(MAX((l + 7258 * cb + 2048) >> 12, 0),
+                                     255);
+            }
+            PENTAX_WR(PENTAX_IZA(0x264) + y * PENTAX_IZA(0x250), out, w1 * 3);
+        }
     }
 }
 
