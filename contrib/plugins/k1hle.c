@@ -61,13 +61,10 @@
  *    0x404e6e1c in ImageContentsWriteService). Image A: B's release sends
  *    A "Sequence request" 0x71 with byte 0x40 (FUN_40092044 stores it at
  *    CC-comm +0xf6, 0x40092160); A's 24 Hz tick FUN_40001aec then takes the
- *    in-sequence branch (FUN_40001a54 tests bit 6 at 0x40001a6c) and stops
- *    scanning keys, so B never saw S2 released (GUI stuck in mode 281 when
- *    A's last report carried the press) and P was dead after a shot. The
- *    test reads bit 6 as clear. ponytail: A's own release sequence (and
- *    its 0x71 reply) never runs; upgrade with the same mechanism model.
- *    The skipped drive task also ends the sequence: it sets the shared
- *    release phase (0x0120FC01, shared variable 0x69) to 6 once the
+ *    in-sequence branch (FUN_40001a54 tests bit 6) and stops scanning
+ *    keys until the sequence ends; A then clears +0xf6 and replies 0x71
+ *    (FUN_40092004). The skipped drive task ends the sequence: it sets
+ *    the shared release phase (0x0120FC01, shared variable 0x69) to 6 once the
  *    mirror is down, then to 0 and sends A 0x71 with 0 (FUN_4057F8A8,
  *    FUN_40579890). Image A's AF (af=1) waits for phase 6 to end its own
  *    release sequence (AfAccessor +0x109 / +0x10D, FUN_4003D06C), and
@@ -137,9 +134,7 @@
  *    the next tag (0x8C) with the overwritten this. ponytail: the tag's
  *    date is left empty; upgrade: an SRIC model that fills the record. Not needed on the KP (verified by runs
  *    without them): the release gate (it releases), the ShootingInformation
- *    guard (no abort), the port 0x7e clear (no drive events) and A's tick
- *    hook: A's sequence bit 6 (byte +0xE7 tested at 0x400219dc, the
- *    K-1 II's 0x40001a6c) is set at the release and cleared again by A.
+ *    guard (no abort) and the port 0x7e clear (no drive events).
  *    Job 7: CaptureBayer FUN_40932ca8, Tv at recipe +0x44, Av at +0x48
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
@@ -173,7 +168,7 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
-       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, ATICK, APO, SRDT, BID,
+       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, APO, SRDT, BID,
        CAPT,
        LVAE, LVS1, LVS2, NFN };
 /*
@@ -184,7 +179,7 @@ static const uint64_t fnpcs[2][NFN] = {
     { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0,
       0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
       0x4057beb8, 0x40262200, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
-      0x404e6e10, 0x40001a6c, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
+      0x404e6e10, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
       0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [WAIT] = 0x40741154,
@@ -347,10 +342,6 @@ static void hit(unsigned int vcpu, void *ud)
             }
             ret(0);
         }
-        return;
-    }
-    if (fn == ATICK) {
-        wr(0, rd(0) & ~0x40u);              /* A: ignore the sequence flag */
         return;
     }
     if (fn >= CAPT) {
