@@ -1531,9 +1531,10 @@ void pentax_ppu_txrx(void)
  *    which hands the frame to the waiting FaceDetectionService (flag 8,
  *    FUN_4028d544); the frame's +0x2C = [+0x58] + [+0x5C] and its list
  *    at [+0x470] (0x2000 bytes) go to the AHFD library (FUN_405a11fc).
- *    Its search windows +0x1C-0x30 and the table RAM +0x1000-0x8FFF the
- *    driver loads (cascade-like words) make it the face-candidate
- *    detector (INF);
+ *    Its search windows +0x1C-0x30, scale steps +0x1C00 and the table RAM
+ *    +0x2000-0xAA7F the driver loads (a boosted cascade of 4 detectors,
+ *    100 Haar + 60 MCT weaks each, ARCHITECTURE.md) make it the
+ *    face-candidate detector (INF);
  *  +0x100 block search (FUN_402f002c, MovieShakeReductionService
  *    FUN_404188f8: up to 5 windows with a search range at +0x10C + 0x28 n)
  *    -> 0x80000 (results +0x11C + 0x28 n) and 0x40000 (a list at
@@ -1554,43 +1555,272 @@ void pentax_ppu_txrx(void)
  * ponytail: the capture ends at the next frame end and copies the Y of
  * the last LV picture (the Vram, so zoomed when LV is; the camera takes
  * the B2Y frame), box-filtered; the other engines end 2 ms after
- * their start; the search reports the scene-faces rectangles (scene
- * coordinates, so off when zoomed), not faces it finds in the Y: no
- * detector. Upgrade: a detector on the captured Y.
+ * their start.
  */
 static uint32_t pentax_ahip_st, pentax_ahip_go, pentax_ahip_nfd;
 static bool pentax_ahip_cap;
 static QEMUTimer *pentax_ahip_t;
+static uint8_t *pentax_ahip_y;          /* the last captured Y */
+static uint32_t pentax_ahip_yw, pentax_ahip_yh;
 float pentax_faces[PENTAX_MAX_FACES][4];
 int pentax_nfaces;
 
-/* Search start: one candidate per scene face, at the nearest scale */
+/* a candidate list entry: score, pose 0 (upright, frontal), scale, centre */
+static void pentax_ahip_put(uint32_t score, int k, uint32_t cx, uint32_t cy)
+{
+    uint32_t e[2] = {
+        cpu_to_le32(MIN(MAX(score, 1), 0xFFFFF)),
+        cpu_to_le32(k | MIN(cx, 1023) << 8 | MIN(cy, 1023) << 20),
+    };
+
+    PENTAX_WR(PENTAX_W20(0x24140470) + pentax_ahip_nfd * 8, e, 8);
+    pentax_ahip_nfd++;
+}
+
+static uint32_t pentax_ahip_step(int k)
+{
+    return PENTAX_W20(0x24141C00 + k / 2 * 4) >> (k & 1 ? 0 : 16) & 0xFFFF;
+}
+
+/*
+ * The detector (no scene-faces): the AHFD library's own frontal classifier,
+ * stage 0, slid over the captured Y at every programmed scale step. FACT
+ * (FUN_40597FEC, the weak functions; table 0x40D2121C): the stage is 100
+ * weak learners of 16 bytes {s32 cumulative threshold, u8 type, x, y, w, h
+ * (in its 22 x 22 window), shift, u32 -> 64 s16 votes}; each sums integral
+ * image corners into a feature value v, bin = clamp((v * 484 / sigma >>
+ * shift) / 32 + 32, 0, 63) (the library's area / sigma at [ctx+0x15C] and
+ * [ctx+0x160] = 0x400, traced), and the window is rejected as soon as the
+ * running sum of votes drops below a threshold. Corners per type
+ * {coefficient, row in H, in H/2, column in W, in W/2} from (x, y), out of
+ * the weak functions: 9-13 two- and three-rectangle and checkerboard
+ * features, 17-22 four-rectangle ones.
+ * ponytail: stage 0 only (the 60 MCT weaks of stage 1 and the brightness
+ * LUT are left to the library's own check), upright and frontal only, the
+ * whole frame (not the +0x1C-0x30 windows), a stride of 1/16 of the side
+ * (at least 2, its phase alternating per search), at most 256 windows
+ * passing and 32 candidates; about 10 ms of host time per search at
+ * 320 x 208. The engine's own tables (+0x2000-0xAA7F, a smaller binarised
+ * cascade) are not used. Upgrade: model the engine (ARCHITECTURE.md, AHIP).
+ */
+static const int8_t pentax_fd_terms[11][16][5] = {
+    { {1, -1, 0, -1, 0}, {-1, 0, 0, -1, 0}, {2, 0, 0, 0, 0},
+      {-2, -1, 0, 0, 0}, {1, -1, 0, 1, 0}, {-1, 0, 0, 1, 0} },      /* 9 */
+    { {1, -1, 0, -1, 0}, {-1, -1, 0, 0, 0}, {2, 0, 0, 0, 0},
+      {-2, 0, 0, -1, 0}, {1, 1, 0, -1, 0}, {-1, 1, 0, 0, 0} },      /* 10 */
+    { {1, -1, 0, -1, 0}, {-1, 0, 0, -1, 0}, {3, 0, 0, 0, 0},
+      {-3, -1, 0, 0, 0}, {-3, 0, 0, 1, 0}, {3, -1, 0, 1, 0},
+      {1, 0, 0, 2, 0}, {-1, -1, 0, 2, 0} },                         /* 11 */
+    { {1, -1, 0, -1, 0}, {-1, -1, 0, 0, 0}, {3, 0, 0, 0, 0},
+      {-3, 0, 0, -1, 0}, {-3, 1, 0, 0, 0}, {3, 1, 0, -1, 0},
+      {1, 2, 0, 0, 0}, {-1, 2, 0, -1, 0} },                         /* 12 */
+    { {1, -1, 0, -1, 0}, {-2, -1, 0, 0, 0}, {-2, 1, 0, 0, 0},
+      {-2, 0, 0, -1, 0}, {4, 0, 0, 0, 0}, {-2, 0, 0, 1, 0},
+      {1, -1, 0, 1, 0}, {1, 1, 0, -1, 0}, {1, 1, 0, 1, 0} },        /* 13 */
+    { {1, 0, 1, 0, 0}, {-1, 0, -1, 0, 0}, {-1, 0, 1, -1, 0},
+      {1, 0, -1, -1, 0}, {-1, -1, 0, 0, -1}, {-1, 0, 0, 0, 1},
+      {1, -1, 0, 0, 1}, {1, 0, 0, 0, -1} },                         /* 17 */
+    { {1, -1, 0, -1, 0}, {1, 0, 0, 0, 0}, {-1, -1, 0, 0, 0},
+      {-1, 0, 0, -1, 0}, {-1, 0, 1, 0, 1}, {1, 0, -1, 0, 1},
+      {1, 0, 1, 0, -1}, {-1, 0, -1, 0, -1} },                       /* 18 */
+    { {1, 0, 1, 0, 0}, {-1, 0, -1, 0, 0}, {-1, 0, 1, -1, 0},
+      {1, 0, -1, -1, 0}, {1, 0, 1, 0, -1}, {1, 1, 1, 0, 1},
+      {-1, 0, 1, 0, 1}, {-1, 1, 1, 0, -1}, {-1, 0, 0, 0, 1},
+      {1, -1, 0, 0, 1}, {1, 0, 0, 0, -1}, {-1, -1, 0, 0, -1},
+      {-1, 0, 0, 0, 0}, {-1, 1, 0, 1, 0}, {1, 0, 0, 1, 0},
+      {1, 1, 0, 0, 0} },                                            /* 19 */
+    { {1, 0, 1, 0, 0}, {-1, 0, -1, 0, 0}, {-1, 0, 1, -1, 0},
+      {1, 0, -1, -1, 0}, {1, 1, 0, 1, 0}, {-1, 0, 0, 1, 0},
+      {-1, 1, 0, 0, 0}, {1, 0, 0, 0, 0}, {-1, 0, 0, 0, 1},
+      {1, -1, 0, 0, 1}, {1, 0, 0, 0, -1}, {-1, -1, 0, 0, -1},
+      {-1, 0, 1, 1, 1}, {1, 0, -1, 1, 1}, {1, 0, 1, 0, 1},
+      {-1, 0, -1, 0, 1} },                                          /* 20 */
+    { {1, 0, 0, -1, 0}, {1, 1, 0, 0, 0}, {-1, 0, 0, 0, 0},
+      {-1, 1, 0, -1, 0}, {1, 0, 0, 0, 1}, {-1, -1, 0, 0, 1},
+      {-1, 0, 0, 0, -1}, {1, -1, 0, 0, -1}, {-1, 0, -1, 0, 0},
+      {-1, 0, 1, 1, 0}, {1, 0, -1, 1, 0}, {1, 0, 1, 0, 0},
+      {-1, 1, 1, 0, 1}, {1, 0, 1, 0, 1}, {1, 1, 1, 0, -1},
+      {-1, 0, 1, 0, -1} },                                          /* 21 */
+    { {1, 0, -1, -1, 0}, {1, 0, 1, 0, 0}, {-1, 0, -1, 0, 0},
+      {-1, 0, 1, -1, 0}, {1, 0, 0, 1, 0}, {-1, -1, 0, 1, 0},
+      {-1, 0, 0, 0, 0}, {1, -1, 0, 0, 0}, {-1, 0, 1, 1, 1},
+      {1, 0, -1, 1, 1}, {1, 0, 1, 0, 1}, {-1, 0, -1, 0, 1},
+      {-1, 1, 0, 0, 1}, {1, 0, 0, 0, 1}, {1, 1, 0, 0, -1},
+      {-1, 0, 0, 0, -1} },                                          /* 22 */
+};
+
+typedef struct {
+    int32_t thr;
+    uint8_t t, x, y, w, h, sh;
+    int16_t votes[64];
+} PentaxFdWeak;
+
+typedef struct {
+    int32_t score;
+    int k, x, y, side;
+} PentaxFdCand;
+
+static int pentax_fd_cmp(const void *a, const void *b)
+{
+    return ((const PentaxFdCand *)b)->score - ((const PentaxFdCand *)a)->score;
+}
+
+#define PENTAX_FD_NW 100
+#define PENTAX_FD_NC 256
+
+static void pentax_ahip_detect(uint32_t nsteps)
+{
+    uint32_t w = pentax_ahip_yw, h = pentax_ahip_yh, sl[3], x, y;
+    g_autofree PentaxFdWeak *wk = g_new(PentaxFdWeak, PENTAX_FD_NW);
+    g_autofree int64_t *ii = g_new0(int64_t, (w + 1) * (h + 1) * 2);
+    int64_t *i2 = ii + (w + 1) * (h + 1);
+    static PentaxFdCand c[PENTAX_FD_NC];
+    static unsigned phase;
+    int nc = 0, i, j, k, nw;
+
+    if (!w || !pentax_body->fd_stages) {
+        return;
+    }
+    /* the stage list {weaks, count, stride}, the weaks and their votes */
+    PENTAX_RD(pentax_body->fd_stages, sl, sizeof(sl));
+    nw = le32_to_cpu(sl[1]);
+    if (nw < 1 || nw > PENTAX_FD_NW || le32_to_cpu(sl[2]) != 16) {
+        return;
+    }
+    for (i = 0; i < nw; i++) {
+        uint8_t r[16];
+        uint32_t vp;
+
+        PENTAX_RD(le32_to_cpu(sl[0]) + i * 16, r, 16);
+        wk[i].thr = ldl_le_p(r);
+        wk[i].t = r[4];
+        wk[i].x = r[5];
+        wk[i].y = r[6];
+        wk[i].w = r[7];
+        wk[i].h = r[8];
+        wk[i].sh = MIN(r[9], 31);
+        vp = ldl_le_p(r + 12);
+        if (wk[i].t < 9 || (wk[i].t > 13 && wk[i].t < 17) || wk[i].t > 22) {
+            return;                                 /* not a Haar stage */
+        }
+        PENTAX_RD(vp, wk[i].votes, sizeof(wk[i].votes));
+        for (j = 0; j < 64; j++) {
+            wk[i].votes[j] = le16_to_cpu(wk[i].votes[j]);
+        }
+    }
+    for (y = 0; y < h; y++) {                       /* integral images */
+        for (x = 0; x < w; x++) {
+            int64_t p = pentax_ahip_y[y * w + x], o = (y + 1) * (w + 1) + x + 1;
+
+            ii[o] = p + ii[o - 1] + ii[o - w - 1] - ii[o - w - 2];
+            i2[o] = p * p + i2[o - 1] + i2[o - w - 1] - i2[o - w - 2];
+        }
+    }
+    for (k = 0; k < nsteps; k++) {
+        int64_t st = pentax_ahip_step(k), side = 1 + st * 21 / 1024;
+        int d = MAX(2, side / 16), o = phase & 1 ? d / 2 : 0;
+        int off[PENTAX_FD_NW][16];
+        int8_t cf[PENTAX_FD_NW][16];
+
+        if (!st || side > MIN(w, h)) {
+            continue;
+        }
+        for (i = 0; i < nw; i++) {          /* corner offsets at this step */
+            const int8_t (*tm)[5] = pentax_fd_terms[wk[i].t - (wk[i].t > 13 ?
+                                                               12 : 9)];
+            int sc[6] = {
+                wk[i].h * st >> 10, (wk[i].h >> 1) * st >> 10,
+                wk[i].w * st >> 10, (wk[i].w >> 1) * st >> 10,
+                wk[i].x * st >> 10, wk[i].y * st >> 10,
+            };
+
+            for (j = 0; j < 16; j++) {
+                int r = sc[5] + tm[j][1] * sc[0] + tm[j][2] * sc[1];
+                int q = sc[4] + tm[j][3] * sc[2] + tm[j][4] * sc[3];
+
+                cf[i][j] = tm[j][0];
+                off[i][j] = MIN(MAX(r, 0), side) * (w + 1) +
+                            MIN(MAX(q, 0), side);
+            }
+        }
+        for (y = o; y + side <= h; y += d) {
+            for (x = o; x + side <= w; x += d) {
+                int64_t *b = ii + y * (w + 1) + x, *b2 = i2 + y * (w + 1) + x;
+                int64_t e = side * (w + 1) + side, n = side * side;
+                int64_t s1 = b[e] - b[side] - b[e - side] + b[0];
+                int64_t s2 = b2[e] - b2[side] - b2[e - side] + b2[0];
+                double sd = sqrt(MAX(s2 * n - s1 * s1, 0)) / n;
+                int64_t n9 = 484 / MAX(sd, 1), sum = 0;
+
+                for (i = 0; sd >= 4 && i < nw; i++) {
+                    int64_t v = 0;
+
+                    for (j = 0; j < 16 && cf[i][j]; j++) {
+                        v += cf[i][j] * b[off[i][j]];
+                    }
+                    v = (v * 1048576 / (st * st) * n9) >> wk[i].sh;
+                    sum += wk[i].votes[MIN(MAX((v >> 5) + 32, 0), 63)];
+                    if (sum < wk[i].thr) {
+                        break;
+                    }
+                }
+                if (sd >= 4 && i == nw && nc < PENTAX_FD_NC) {
+                    c[nc++] = (PentaxFdCand){ sum, k, x + side / 2,
+                                              y + side / 2, side };
+                }
+            }
+        }
+    }
+    phase++;
+    /* best first, one per face: the library clusters overlapping ones */
+    qsort(c, nc, sizeof(c[0]), pentax_fd_cmp);
+    for (i = 0; i < nc && pentax_ahip_nfd < 32; i++) {
+        for (j = 0; j < i; j++) {
+            int ox = MIN(c[i].x + c[i].side / 2, c[j].x + c[j].side / 2) -
+                     MAX(c[i].x - c[i].side / 2, c[j].x - c[j].side / 2);
+            int oy = MIN(c[i].y + c[i].side / 2, c[j].y + c[j].side / 2) -
+                     MAX(c[i].y - c[i].side / 2, c[j].y - c[j].side / 2);
+            int m = MIN(c[i].side, c[j].side);
+
+            if (c[j].side && ox > 0 && oy > 0 && ox * oy * 10 >= m * m * 3) {
+                c[i].side = 0;                      /* dropped */
+                break;
+            }
+        }
+        if (c[i].side) {
+            pentax_ahip_put(c[i].score, c[i].k, c[i].x, c[i].y);
+        }
+    }
+}
+
+/*
+ * Search start: the scene-faces rectangles if any (test input: one
+ * candidate each, at the nearest scale), else the detector's candidates.
+ */
 static void pentax_ahip_search(void)
 {
     uint32_t s = PENTAX_W20(0x24140210), w = s & 0xFFFF, h = s >> 16;
     uint32_t n = PENTAX_W20(0x2414000C) & 0xFF;
-    uint32_t e[2];
     int i, k, best;
 
     pentax_ahip_nfd = 0;
+    if (!pentax_nfaces) {
+        pentax_ahip_detect(n);
+        return;
+    }
     for (i = 0; i < pentax_nfaces && n; i++) {
         float *f = pentax_faces[i];
         double side = (f[2] * w + f[3] * h) / 2, d, bd = 1e9;
-        uint32_t cx = (f[0] + f[2] / 2) * w, cy = (f[1] + f[3] / 2) * h;
 
         for (best = 0, k = 0; k < n; k++) {
-            uint32_t t = PENTAX_W20(0x24141C00 + k / 2 * 4) >>
-                         (k & 1 ? 0 : 16) & 0xFFFF;
-            d = fabs(1 + t * 21 / 1024.0 - side);
+            d = fabs(1 + pentax_ahip_step(k) * 21 / 1024.0 - side);
             if (d < bd) {
                 bd = d;
                 best = k;
             }
         }
-        e[0] = cpu_to_le32(0x80000);   /* ponytail: any score, upright */
-        e[1] = cpu_to_le32(best | MIN(cx, 1023) << 8 | MIN(cy, 1023) << 20);
-        PENTAX_WR(PENTAX_W20(0x24140470) + pentax_ahip_nfd * 8, e, 8);
-        pentax_ahip_nfd++;
+        pentax_ahip_put(0x80000, best, (f[0] + f[2] / 2) * w,
+                        (f[1] + f[3] / 2) * h);
     }
 }
 
@@ -1634,6 +1864,12 @@ static void pentax_ahip_frame(void)
     cin = g_malloc0(w1 + 1);                   /* CbCr pairs, odd w1 */
     sum = g_new(uint32_t, w1 ?: 1);
     out = g_malloc(w ?: 1);
+    pentax_ahip_yw = pentax_ahip_yh = 0;
+    if (w1 >= w && h1 >= h && w <= 1024 && h <= 1024) {
+        pentax_ahip_y = g_realloc(pentax_ahip_y, w * h);
+        pentax_ahip_yw = w;
+        pentax_ahip_yh = h;
+    }
     for (y = 0; w1 >= w && h1 >= h && w <= 4096 && w1 <= 8192 && y < h; y++) {
         uint32_t sy0 = y * h1 / h, sy1 = (y + 1) * h1 / h;
 
@@ -1662,6 +1898,9 @@ static void pentax_ahip_frame(void)
             }
         }
         PENTAX_WR(PENTAX_W20(0x24140458) + (hwaddr)y * w, out, w);
+        if (pentax_ahip_yw) {
+            memcpy(pentax_ahip_y + y * w, out, w);
+        }
     }
     for (x = 0; x < 3 * 256; x++) {
         hist[x] = cpu_to_le32(hist[x]);

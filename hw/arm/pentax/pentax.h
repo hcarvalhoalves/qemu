@@ -124,6 +124,7 @@ typedef struct PentaxBody {
     bool ae_ppu_wd;                     /* AE wave detection in the PPU */
     double aewd_k;                      /* its scale, a calibration knob */
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
+    uint32_t fd_stages;     /* AHFD frontal classifier's stage list (ROM) */
     PentaxCis cis;
 } PentaxBody;
 

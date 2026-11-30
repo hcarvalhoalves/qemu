@@ -166,6 +166,7 @@ static const PentaxBody kp_body = {
      */
     .aewd_k = 8.5,
     .raw_w = 6112, .raw_h = 4060,
+    .fd_stages = 0x40DD6C44,
     /*
      * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
      * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2
