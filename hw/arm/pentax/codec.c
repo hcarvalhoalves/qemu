@@ -827,8 +827,11 @@ static void pentax_h264_cmd(uint32_t cmd)
  * timeout. 0x2002A100 bits [1:0] = 0 (FUN_4028d0b4) is answered by flag
  * 0x2002A300 bit 16 (enable 0x2002A200, event 0x80000042); then
  * 0x20024104 = 1 (FUN_4028cddc) by 0x20024304 bit 0 (enable 0x20024204,
- * event 0x8000003A). Flags W1C. ponytail: done at once, only these two
- * values (the only ones written, K-1 II mmio log).
+ * event 0x8000003A). The next codec start (FUN_406fd844; the first one
+ * finds the bridge as reset left it and skips this) does 0x20024104 = 1
+ * again, then 0x2002A100 = 1, answered by 0x2002A300 bit 0 (enable bit
+ * 0, same event). Flags W1C. ponytail: done at once, only these values
+ * (the only ones written, K-1 II mmio log).
  */
 static uint32_t pentax_axi_a, pentax_axi_b;
 
@@ -877,8 +880,8 @@ void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         pentax_axi_a &= ~val;
     } else if (pa == 0x20024304) {
         pentax_axi_b &= ~val;
-    } else if (pa == 0x2002A100 && !(val & 3)) {
-        pentax_axi_a |= 0x10000;
+    } else if (pa == 0x2002A100 && (val & 3) < 2) {
+        pentax_axi_a |= val & 1 ? 1 : 0x10000;
     } else if (pa == 0x20024104 && (val & 3) == 1) {
         pentax_axi_b |= 1;
     }
