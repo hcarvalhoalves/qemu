@@ -16,9 +16,11 @@
  * row 1 bit 1 the still/movie lever (id 0xC = bitmap byte 1 bit 7, set by
  * A's "emulate Movie switch" FUN_400c0290; V toggles it, set: movie live
  * view); row 2 bit 4 erase; reg 1 bit 2 ISO.
- * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8).
- * ponytail: which code is which dial position is unknown (FUN_4041ac54 maps
- * them); keys 1-9 give codes 1,2,3,5..10, 0 the boot code 0xF.
+ * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8). A's
+ * "emulate Mode Dial" (FUN_400be1d0) names the codes, the KP's set: P 1,
+ * Sv 5, Tv 7, Av 6, TAv 14, M 15 (the boot code), B 13, USER1-5 2, 10, 11,
+ * 9, 8, and Green 3 (no K-1 II position); the one code left, 12, is X.
+ * Keys 1-9, 0: P, Sv, Tv, Av, TAv, M, B, X, USER1, USER2.
  */
 static const PentaxKey k1ii_keys[] = {
     { Q_KEY_CODE_LEFT,        PK_ROW0, 0x02 },
@@ -35,7 +37,7 @@ static const PentaxKey k1ii_keys[] = {
     { Q_KEY_CODE_V,           PK_ROW1, 0x02, true },    /* still/movie */
 };
 
-static const uint8_t k1ii_md[10] = { 0xF, 1, 2, 3, 5, 6, 7, 8, 9, 10 };
+static const uint8_t k1ii_md[10] = { 10, 1, 5, 7, 6, 14, 15, 13, 12, 2 };
 
 static const PentaxDial k1ii_dials[] = {
     { 2, 0, 0x0F, k1ii_md, 10, 0, 0, 0 },      /* mode dial: digits */
