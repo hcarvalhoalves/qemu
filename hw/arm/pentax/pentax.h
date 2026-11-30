@@ -44,7 +44,8 @@ typedef struct {
 /*
  * A rotary dial on DPU key row `row`: keys[row] = (keys[row] & ~mask) |
  * codes[pos] << shift. dec/inc = 0: the digit keys 0-9 select position
- * 0-9; else those qcodes step it cyclically. pos starts at `start`.
+ * 0-9 and Shift+0-9 position 10-19 (a code 0xFF: no position); else those
+ * qcodes step it cyclically. pos starts at `start`.
  */
 typedef struct {
     uint8_t row, shift, mask;

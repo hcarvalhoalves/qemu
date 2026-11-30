@@ -53,20 +53,20 @@ static const PentaxKey kp_keys[] = {
  * cyclic position order is inferred from one-bit steps. Mode dial: row 3
  * high nibble, 3 AUTO, 1 P, 5 Sv, 7 Tv, 6 Av, 14 TAv, 15 M (idle), 12 B
  * (13 reads as 12), 8 USER5, 9 USER4, 11 USER3, 10 USER2, 2 USER1; 0 and
- * 4 change nothing. Keys 1-9, 0 = AUTO P Sv Tv Av TAv M B U1 U2 (kp_md is
- * indexed by the digit). Function dial: row 2 bits 0-2 (6 reads as 7),
+ * 4 change nothing. Keys 1-9, 0 = AUTO P Sv Tv Av TAv M B U1 U2 and
+ * Shift+3-5 = U3 U4 U5 (kp_md is indexed by the digit, +10 with Shift). Function dial: row 2 bits 0-2 (6 reads as 7),
  * 4 C1, 5 C2, 1 C3, 0 CH/CL, 2 HDR, 3 AE, 7 "--" (idle); ';' / '\'' step
  * it. Setting dial: row 3 low nibble, 14 detents (FUN_400d252c); '-' /
  * '=' step it (bitmap byte 10 = +1 / -1).
- * ponytail: USER3-5 have no key (codes 11, 9, 8); add keys if needed.
  */
-static const uint8_t kp_md[10] = { 10, 3, 1, 5, 7, 6, 14, 15, 12, 2 };
+static const uint8_t kp_md[16] = { 10, 3, 1, 5, 7, 6, 14, 15, 12, 2,
+                                   0xFF, 0xFF, 0xFF, 11, 9, 8 };
 static const uint8_t kp_fd[7] = { 4, 5, 1, 0, 2, 3, 7 };
 static const uint8_t kp_sd[14] = { 0xF, 0xD, 9, 0xB, 3, 1, 5, 7, 6, 2,
                                    0xA, 8, 0xC, 0xE };
 
 static const PentaxDial kp_dials[] = {
-    { 3, 4, 0xF0, kp_md, 10, 0, 0, 0 },        /* mode dial: digits */
+    { 3, 4, 0xF0, kp_md, 16, 0, 0, 0 },        /* mode dial: digits */
     { 2, 0, 0x07, kp_fd, 7, 6, Q_KEY_CODE_SEMICOLON, Q_KEY_CODE_APOSTROPHE },
     { 3, 0, 0x0F, kp_sd, 14, 0, Q_KEY_CODE_MINUS, Q_KEY_CODE_EQUAL },
 };

@@ -713,6 +713,7 @@ static const PentaxKey pentax_kmap[] = {
 };
 
 static uint8_t pentax_dial_pos[4];
+static bool pentax_shift;         /* Shift+digit d: digit dial position 10+d */
 
 static void pentax_key(const PentaxKey *k, int q, bool down)
 {
@@ -740,7 +741,8 @@ static bool pentax_dial(int n, int q, int dig)
     const PentaxDial *d = &pentax_body->dials[n];
     uint8_t *pos = &pentax_dial_pos[n], *row = &pentax_keys[d->row];
 
-    if (d->dec ? q != d->inc && q != d->dec : dig < 0) {
+    if (d->dec ? q != d->inc && q != d->dec
+               : dig < 0 || dig >= d->n || d->codes[dig] == 0xFF) {
         return false;
     }
     *pos = d->dec ? (*pos + (q == d->inc ? 1 : d->n - 1)) % d->n : dig;
@@ -760,6 +762,12 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                  q >= Q_KEY_CODE_1 && q <= Q_KEY_CODE_9 ? q - Q_KEY_CODE_1 + 1
                                                         : -1;
 
+    if (q == Q_KEY_CODE_SHIFT || q == Q_KEY_CODE_SHIFT_R) {
+        pentax_shift = down;
+    }
+    if (dig >= 0 && pentax_shift) {
+        dig += 10;
+    }
     if (pentax_keys_log) {
         fprintf(pentax_keys_log, "%.6f %s %s\n",
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
