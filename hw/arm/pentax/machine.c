@@ -16,7 +16,7 @@
  * channel its driver uses (nand.c), the TransRect fill/copy engine, LCD
  * VSYNC and scan-out (NV12 main layer + OSD planes -> a 720x480 console),
  * the IZA image engine (rotate, resize, fill as used by playback;
- * display.c), the RAW codec and the JPEG codec (codec.c) and, for live
+ * display.c), the RAW, JPEG and H.264 codecs (codec.c) and, for live
  * view and stills, a mock image sensor (frame clock, picture, sensor-raw
  * readout and B2Y development, AE/AWB statistics) and the PPU link
  * (sensor.c). Every other device window is a RAM-like register file
