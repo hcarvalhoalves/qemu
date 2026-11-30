@@ -228,8 +228,8 @@ static double af_texture(double x)
     int64_t k = floor(x / AF_KNOT);
     double t = x / AF_KNOT - k, a, b;
 
-    a = (((uint32_t)k * 2654435761u) >> 16 & 0x1FF) - 256;
-    b = (((uint32_t)(k + 1) * 2654435761u) >> 16 & 0x1FF) - 256;
+    a = (int)(((uint32_t)k * 2654435761u) >> 16 & 0x1FF) - 256;
+    b = (int)(((uint32_t)(k + 1) * 2654435761u) >> 16 & 0x1FF) - 256;
     return a + (b - a) * t * t * (3 - 2 * t);
 }
 
