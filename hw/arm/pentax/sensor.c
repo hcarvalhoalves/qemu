@@ -1171,13 +1171,17 @@ static void pentax_aeawb(void)
  * then; the board's VD could fall inside a batch and mix two frames').
  * ponytail: CFA R G / G B, 14 bits (the trims clip at 0x3FFF), black 64,
  * the register meanings and the latch point are INF, the period is the
- * board's VD. Readout modes m 0-2 are worth 2.07, 5.38, 8.44 x, not the
- * firmware's 1, 4, 8: fitted so that each mode converges to the same
- * brightness (the firmware's per-mode factor in +0x13C, or AeSensor.bin,
- * its AE-sensor calibration, which is not on the A: drive). PENTAX_AES_K
- * is the calibration knob: P at scene-ev 0 meters the as-shot EV
- * (fitted on a host JPEG scene, scene.jpg, given 1/125 F8 ISO 100, EV 13:
- * P gave 1/400 F8 ISO 200 at 0.1).
+ * board's VD (INF: the firmware's long integration counts periods of
+ * 40 / 33.4 ms, 50 / 60 Hz, so the real sensor runs at that rate).
+ * Readout modes m 0-3 are worth the firmware's 1, 4, 8, 40 (FACT: the
+ * split FUN_404BA284 divides the gain by them, and the wave detection
+ * normalises every type to the same 4 x mean per cell), times 2.07,
+ * the mode-0 calibration kept from the earlier fit. The old fitted
+ * 2.07 / 5.38 / 8.44 made each step from a dim mode to mode 0 meter
+ * up to 1 EV too bright. PENTAX_AES_K is the calibration knob: P at
+ * scene-ev 0 meters the as-shot EV (fitted on a host JPEG scene,
+ * scene.jpg, given 1/125 F8 ISO 100, EV 13: P gave 1/400 F8 ISO 200 at
+ * 0.1).
  */
 #define PENTAX_AES_K 0.066
 static uint32_t pentax_aes_reg[0x80], pentax_aes_lat[0x80];
@@ -1247,7 +1251,7 @@ static double pentax_aes_exposure(void)
         {40004, 40005, 40014, 40023},
         {33413, 33402, 33415, 33451},
     };
-    static const double sens[4] = {2.07, 5.38, 8.44, 40};
+    static const double sens[4] = {2.07, 8.28, 16.56, 82.8};  /* 1/4/8/40 */
     static const double cds[4] = {1, M_SQRT1_2, M_SQRT2, 2};
     const uint32_t *r = pentax_aes_lat;
     uint32_t r12 = r[0x12], r31 = r[0x31];
