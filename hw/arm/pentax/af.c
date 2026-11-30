@@ -27,9 +27,27 @@
  * read 0; mode 2 counts both edges of one phase (x2); CONFB SS bits 18-16
  * = 5 at the end of a transfer; the M100 gives one ADCLK pulse per pixel
  * of a line and stops.
- * ponytail: one pixel per AF_PX_NS while UDC1 runs, whatever the PWM pixel
- * clock (0x2C012C20) is programmed to; pixels are made lazily on each
- * access to UDC1 / ch5 / ch6 and at the compare. UDC3 raises no interrupt.
+ *  - The pixel clock is PWM 0x2C012C20 (cycle +4, duty +8, control +0xC,
+ *    bit 15 CNTE). A runs it at cycle 4 / duty 1, stops it in the compare
+ *    handler (control 0x5010, FUN_40040A9C) and starts it again (0xD010,
+ *    FUN_40019250) once the next zone is set up; within a line it also
+ *    switches to cycle 1 / duty 0 for a while (MMIO log of a half-press).
+ * INF: the PWM unit counts a 27 MHz clock, the reload timers' (timer ch1's
+ * 1 ms is 27000 counts), with the clock select (control bits 11-10) as
+ * /1, /4, /16, /64: 185 ns per pixel, 1.08 ms per line at cycle 4.
+ * ponytail: pixels are made lazily on each access to UDC1 / ch5 / ch6 /
+ * the pixel clock and at the compare. The count stops at the compare while
+ * its interrupt is pending, standing in for A's handler stopping the clock
+ * (QEMU's timer and interrupt latency is tens of microseconds; the
+ * handler, FUN_400838D8, asserts at AfSensorReadout.cpp:337 and cuts the
+ * readout when the count is past the zone end or more than 0xA2 short of
+ * it). UDC3 raises no interrupt.
+ * F: with one pixel per microsecond whatever the PWM did (before), the
+ * readouts A makes while the lens drives (only the Spot area's zones, area
+ * 0x28 without 0xC) read hundreds to thousands of units off, also with the
+ * picture frozen at one lens position; a sign flip reversed AF-S into a
+ * search to a hard stop. Since, they read within a few units of the
+ * neighbouring full readouts.
  */
 #include "qemu/osdep.h"
 #include <math.h>
@@ -40,7 +58,8 @@
 #include "pentax.h"
 
 #define AF_DMA   0x2C030060             /* ch5; ch6 at +0x10 */
-#define AF_PX_NS 1000                   /* INF: about 6 ms per line */
+#define AF_PXCLK 0x2C012C20             /* the pixel clock's PWM channel */
+#define AF_PCLK_HZ 27e6                 /* INF: the PWM unit's clock */
 #define AF_LINE_PX 5832                 /* the M100's ADCLK pulses per line */
 #define R(a)     ldl_le_p(pentax_w2c + ((a) - 0x2C000000))
 #define W(a, v)  stl_le_p(pentax_w2c + ((a) - 0x2C000000), (v))
@@ -54,6 +73,7 @@ typedef struct {
 static AfUdc af_udc[2] = { { 0x2C014020 }, { 0x2C014060 } };
 static QEMUTimer *af_tm;
 static int64_t af_t0;                   /* virtual ns of pixel count 0 */
+static double af_px = 5e9 / AF_PCLK_HZ; /* ns per pixel, now */
 
 /* n counts (signed) on u while it runs; flags and registers follow */
 static void af_udc_count(AfUdc *u, int n)
@@ -349,7 +369,7 @@ static void af_clock(uint32_t n)
     AfUdc *u = &af_udc[0];
     int ch;
 
-    while (u->cnt < n) {
+    while (u->cnt < n && !(u->cmpf && (R(u->base + 0xC) & 0x40))) {
         for (ch = 0; ch < 2; ch++) {
             hwaddr c = AF_DMA + 0x10 * ch;
             uint32_t a = R(c), d = R(c + 0xC);
@@ -372,9 +392,10 @@ static void af_clock(uint32_t n)
     }
 }
 
+/* UDC1 counts and the pixel clock runs */
 static bool af_running(void)
 {
-    return R(af_udc[0].base + 0xC) & 0x80;
+    return (R(af_udc[0].base + 0xC) & 0x80) && (R(AF_PXCLK + 0xC) & 0x8000);
 }
 
 static void af_arm(void)
@@ -382,7 +403,7 @@ static void af_arm(void)
     uint32_t rcr = R(af_udc[0].base + 4) & 0xFFFF;
 
     if (af_running() && rcr > af_udc[0].cnt && rcr <= AF_LINE_PX) {
-        timer_mod(af_tm, af_t0 + (int64_t)rcr * AF_PX_NS);
+        timer_mod(af_tm, af_t0 + (int64_t)ceil(rcr * af_px));
     } else {
         timer_del(af_tm);
     }
@@ -401,7 +422,8 @@ static int af_which(hwaddr pa)
                       (pa >= 0x2C011020 && pa < 0x2C011030))) {
         return 1;               /* the motor's PWM ch1 / ch2 and timer ch2 */
     }
-    return pentax_af && pa >= AF_DMA && pa < AF_DMA + 0x20 ? 0 : -1;
+    return pentax_af && ((pa >= AF_DMA && pa < AF_DMA + 0x20) ||
+                         (pa >= AF_PXCLK && pa < AF_PXCLK + 0x10)) ? 0 : -1;
 }
 
 /* Catch up before an access to the AF counters or DMA; true if one. */
@@ -415,8 +437,7 @@ bool pentax_af_sync(hwaddr pa)
     if (i) {
         pentax_af_motor();
     } else if (af_running()) {
-        int64_t n = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - af_t0) /
-                    AF_PX_NS;
+        int64_t n = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - af_t0) / af_px;
 
         af_clock(MIN(n, AF_LINE_PX));
     }
@@ -461,8 +482,10 @@ void pentax_af_wr(hwaddr pa)
         }
     }
     if (!i) {
+        af_px = ((R(AF_PXCLK + 4) & 0xFFFF) + 1.0) *
+                (1 << 2 * ((R(AF_PXCLK + 0xC) >> 10) & 3)) * 1e9 / AF_PCLK_HZ;
         af_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
-                (int64_t)af_udc[0].cnt * AF_PX_NS;
+                (int64_t)(af_udc[0].cnt * af_px);
         af_arm();
     }
     af_irq();
