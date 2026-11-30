@@ -54,7 +54,8 @@ static const PentaxKey kp_keys[] = {
  * high nibble, 3 AUTO, 1 P, 5 Sv, 7 Tv, 6 Av, 14 TAv, 15 M (idle), 12 B
  * (13 reads as 12), 8 USER5, 9 USER4, 11 USER3, 10 USER2, 2 USER1; 0 and
  * 4 change nothing. Keys 1-9, 0 = AUTO P Sv Tv Av TAv M B U1 U2 and
- * Shift+3-5 = U3 U4 U5 (kp_md is indexed by the digit, +10 with Shift). Function dial: row 2 bits 0-2 (6 reads as 7),
+ * Shift+3-5 = U3 U4 U5 (kp_md is indexed by the digit, +10 with Shift).
+ * Function dial: row 2 bits 0-2 (6 reads as 7),
  * 4 C1, 5 C2, 1 C3, 0 CH/CL, 2 HDR, 3 AE, 7 "--" (idle); ';' / '\'' step
  * it. Setting dial: row 3 low nibble, 14 detents (FUN_400d252c); '-' /
  * '=' step it (bitmap byte 10 = +1 / -1).
