@@ -65,6 +65,15 @@
  *    A's last report carried the press) and P was dead after a shot. The
  *    test reads bit 6 as clear. ponytail: A's own release sequence (and
  *    its 0x71 reply) never runs; upgrade with the same mechanism model.
+ *    The skipped drive task also ends the sequence: it sets the shared
+ *    release phase (0x0120FC01, shared variable 0x69) to 6 once the
+ *    mirror is down, then to 0 and sends A 0x71 with 0 (FUN_4057F8A8,
+ *    FUN_40579890). Image A's AF (af=1) waits for phase 6 to end its own
+ *    release sequence (AfAccessor +0x109 / +0x10D, FUN_4003D06C), and
+ *    until then runs no AF: AF stopped after the first still. So the
+ *    mirror-down hook writes phase 6, and back in CaptureBayer B sleeps
+ *    SEQ_SETTLE_MS and runs ReleaseService's own sequence end
+ *    FUN_402622E8 (phase 0, 0x71 with 0), see mdn_ret_hit.
  *    ponytail: mirror and exposure complete instantly and the release
  *    gate is forced; upgrade with reload-timer IRQs (A's 1 ms tick, which
  *    should clear the gate) plus the encoder inputs. The DspState reply
@@ -200,6 +209,18 @@ static const struct {
 static const uint64_t *fnpc = fnpcs[0];
 static int mdl;
 static uint32_t shutter_this;
+/*
+ * K-1 II sequence end (job 5): PermitMirrorDown's return sites in
+ * CaptureBayer, the shared release-phase byte (shared variable 0x69), B's
+ * sleep(ms) and ReleaseService's sequence end FUN_402622E8 (this).
+ */
+static const uint64_t mdn_ret[] = { 0x4038802c, 0x403897bc, 0x4038a97c,
+                                    0x4038b3cc };
+#define REL_PHASE 0x0120fc01u
+#define B_SLEEP   0x4067ab8cu
+#define SEQ_END   0x402622e8u
+#define SEQ_SETTLE_MS 10
+static int seq_end;
 /* user-data marker words: K-1 II 0x429ae0e0/e4/f8 = obj + 0x20/0x24/0x38 */
 static const uint32_t marker[] = { 0x20, 0x24, 0x38 };
 #define HBASE 0xBF000000u
@@ -403,6 +424,12 @@ static void hit(unsigned int vcpu, void *ud)
             return;
         }
         wrm(shutter_this + mdls[mdl].st, &st, 1);
+        if (mdl == 0) {
+            uint8_t ph = 6;     /* the drive task's "mirror down" phase */
+
+            wrm(REL_PHASE, &ph, 1);
+            seq_end = 2;
+        }
     }
     if (fn >= SHO_B && fn <= WAIT) {
         static const uint32_t ev[] = { 0x400007, 0x400008, 0x400001,
@@ -519,6 +546,26 @@ static void hit(unsigned int vcpu, void *ud)
     }
 }
 
+/*
+ * Back in CaptureBayer after the posted mirror-down: call what the skipped
+ * drive task does at its end (FUN_4057F8A8 / FUN_40579890), B's own
+ * FUN_402622E8: phase 0 and "Sequence request" 0x71 with 0 to A, after
+ * SEQ_SETTLE_MS in phase 6. Image A's AF ends its release sequence on
+ * phase 6 (FUN_4003D06C -> FUN_4003C60C) and needs the 0x71 to drop its
+ * sequence flag (CC-comm +0xF6 bit 6), or it starts the sequence again.
+ * Each call returns to the hooked instruction (lr = its address).
+ * ponytail: a fixed settle time; the phases 1-5 are not written.
+ */
+static void mdn_ret_hit(unsigned int vcpu, void *ud)
+{
+    if (!seq_end) {
+        return;
+    }
+    wr(4, (uint32_t)(uintptr_t)ud);
+    wr(0, seq_end-- == 2 ? SEQ_SETTLE_MS : shutter_this);
+    qemu_plugin_set_pc(seq_end ? B_SLEEP : SEQ_END);
+}
+
 static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 {
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
@@ -530,6 +577,13 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                 (f != MARK || markers) && (f != APO || !apo)) {
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, hit, QEMU_PLUGIN_CB_RW_REGS_PC, GINT_TO_POINTER(f));
+            }
+        }
+        for (size_t k = 0; mdl == 0 && k < G_N_ELEMENTS(mdn_ret); k++) {
+            if (va == mdn_ret[k]) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, mdn_ret_hit, QEMU_PLUGIN_CB_RW_REGS_PC,
+                    (void *)(uintptr_t)va);
             }
         }
     }
