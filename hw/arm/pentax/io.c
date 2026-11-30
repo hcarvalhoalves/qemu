@@ -7,6 +7,10 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/cpu.h"
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "qapi/util.h"
+#include "ui/input.h"
 #include "pentax.h"
 
 /* ---- body sub-MCU ("cpu") -----------------------------------------------
@@ -661,6 +665,8 @@ static bool pentax_dial(int n, int q, int dig)
     return true;
 }
 
+static FILE *pentax_keys_log;     /* keys-log, below */
+
 static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                              InputEvent *evt)
 {
@@ -670,6 +676,12 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                  q >= Q_KEY_CODE_1 && q <= Q_KEY_CODE_9 ? q - Q_KEY_CODE_1 + 1
                                                         : -1;
 
+    if (pentax_keys_log) {
+        fprintf(pentax_keys_log, "%.6f %s %s\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
+                QKeyCode_str(q), down ? "down" : "up");
+        fflush(pentax_keys_log);
+    }
     for (i = 0; i < ARRAY_SIZE(pentax_kmap); i++) {
         pentax_key(&pentax_kmap[i], q, down);
     }
@@ -769,8 +781,110 @@ void pentax_io_init(void)
     memory_region_add_subregion(get_system_memory(), 0xFFF6F000, mr);
 }
 
+/*
+ * keys=FILE: key events on the virtual clock, so a run with keys is as
+ * deterministic as the clock (icount with sleep=off: exactly). Lines are
+ * "MS KEY [down|up]", MS virtual milliseconds from power-on, KEY a QKeyCode
+ * name (as QMP send-key); without down/up the key is held 100 ms. keys-log
+ * writes every key the board gets (window, QMP, this script) in the same
+ * format, so a live run's log replays it.
+ */
+typedef struct {
+    int64_t ns;
+    int seq, q;
+    bool down;
+} PentaxKeyEv;
+
+char *pentax_keys_path, *pentax_keys_log_path;
+static GArray *pentax_ks;
+static guint pentax_ks_next;
+static QEMUTimer *pentax_ks_t;
+
+static gint pentax_ks_cmp(gconstpointer a, gconstpointer b)
+{
+    const PentaxKeyEv *x = a, *y = b;
+
+    return x->ns != y->ns ? (x->ns < y->ns ? -1 : 1) : x->seq - y->seq;
+}
+
+static void pentax_ks_add(int64_t ns, int q, bool down)
+{
+    PentaxKeyEv e = { ns, pentax_ks->len, q, down };
+
+    g_array_append_val(pentax_ks, e);
+}
+
+static void pentax_ks_fire(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    PentaxKeyEv *e = &g_array_index(pentax_ks, PentaxKeyEv, 0);
+
+    while (pentax_ks_next < pentax_ks->len && e[pentax_ks_next].ns <= now) {
+        qemu_input_event_send_key_qcode(NULL, e[pentax_ks_next].q,
+                                        e[pentax_ks_next].down);
+        pentax_ks_next++;
+    }
+    if (pentax_ks_next < pentax_ks->len) {
+        timer_mod(pentax_ks_t, e[pentax_ks_next].ns);
+    }
+}
+
+static void pentax_ks_load(const char *path)
+{
+    g_autofree char *buf = NULL;
+    g_auto(GStrv) lines = NULL;
+    GError *err = NULL;
+    int i;
+
+    if (!g_file_get_contents(path, &buf, NULL, &err)) {
+        error_report("pentax: keys: %s", err->message);
+        exit(1);
+    }
+    pentax_ks = g_array_new(false, false, sizeof(PentaxKeyEv));
+    lines = g_strsplit(buf, "\n", 0);
+    for (i = 0; lines[i]; i++) {
+        char key[32], dir[8] = "";
+        double ms;
+        int n = sscanf(lines[i], "%lf %31s %7s", &ms, key, dir), q;
+
+        if (n <= 0 || lines[i][strspn(lines[i], " \t\r")] == '#') {
+            continue;
+        }
+        q = n >= 2 ? qapi_enum_parse(&QKeyCode_lookup, key, -1, NULL) : -1;
+        if (q < 0 || !(ms >= 0) ||
+            (n == 3 && strcmp(dir, "down") && strcmp(dir, "up"))) {
+            error_report("pentax: keys: %s:%d: want MS KEY [down|up]",
+                         path, i + 1);
+            exit(1);
+        }
+        if (n == 3) {
+            pentax_ks_add(ms * 1e6, q, !strcmp(dir, "down"));
+        } else {
+            pentax_ks_add(ms * 1e6, q, true);
+            pentax_ks_add((ms + 100) * 1e6, q, false);
+        }
+    }
+    g_array_sort(pentax_ks, pentax_ks_cmp);
+    if (pentax_ks->len) {
+        pentax_ks_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_ks_fire, NULL);
+        timer_mod(pentax_ks_t,
+                  g_array_index(pentax_ks, PentaxKeyEv, 0).ns);
+    }
+}
+
 void pentax_kbd_init(void)
 {
+    if (pentax_keys_log_path) {
+        pentax_keys_log = fopen(pentax_keys_log_path, "w");
+        if (!pentax_keys_log) {
+            error_report("pentax: keys-log: cannot write %s",
+                         pentax_keys_log_path);
+            exit(1);
+        }
+    }
+    if (pentax_keys_path) {
+        pentax_ks_load(pentax_keys_path);
+    }
     qemu_input_handler_activate(qemu_input_handler_register(NULL,
                                                             &pentax_kbd));
 }

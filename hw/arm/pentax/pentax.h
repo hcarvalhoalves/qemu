@@ -165,6 +165,7 @@ extern int pentax_ev_q12;
 /* sensor-raw-exposure T:ISO:F */
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
 extern char *pentax_sraw_path, *pentax_nand_path;
+extern char *pentax_keys_path, *pentax_keys_log_path;   /* io.c */
 /* scene-faces: x, y, w, h in 0..1 of the raw's picture area */
 #define PENTAX_MAX_FACES 8
 extern float pentax_faces[PENTAX_MAX_FACES][4];
