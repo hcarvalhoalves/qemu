@@ -127,6 +127,7 @@ typedef struct PentaxBody {
     bool jpeg_rate_size;                /* rate passes use +0x1C/+0x18 size */
     bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */
     bool ae_ppu_wd;                     /* AE wave detection in the PPU */
+    bool af_ppu;                        /* AF lines read from the PPU */
     double aewd_k;                      /* its scale, a calibration knob */
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
     uint32_t fd_stages;     /* AHFD frontal classifier's stage list (ROM) */
@@ -201,11 +202,17 @@ void pentax_af_motor(void);
 void pentax_tmr_pulse(int ch, unsigned n);
 extern uint32_t pentax_af_focus;
 void pentax_af_wr(hwaddr pa);
+bool pentax_afppu_selected(void);
+void pentax_afppu_cs(void);
+bool pentax_afppu_line(void);
+uint8_t pentax_afppu_xfer(uint8_t out);
 #define PENTAX_EXIU_AE 0x18        /* AE-sensor AFE VSYNC, GIC 0xD4 */
 #define PENTAX_EXIU_PPU 30          /* LV process done, GIC 0xDA */
 #define PENTAX_EXIU_INT0 7          /* PPU INT0, GIC 0xB3 */
 #define PENTAX_EXIU_AFM 0x10        /* AF motor encoder edge (polled) */
+#define PENTAX_EXIU_AFPPU 0x1C      /* KP PPU INT1: AF AD end, GIC 0xD8 */
 void pentax_exiu_pulse(int ch);
+void pentax_exiu_input(int ch, bool old, bool new);
 void pentax_kbd_init(void);
 
 /* nand.c: Denali NAND, DMA ch0 */

@@ -538,3 +538,106 @@ void pentax_af_wr(hwaddr pa)
     }
     af_irq();
 }
+
+/*
+ * KP (PentaxBody.af_ppu): the PPU converts the M100's lines and keeps them;
+ * image A reads them over its own link. FACT (KP 1.31 image A, Ghidra and
+ * a register trace of a readout):
+ *  - The link is MFS ch1 in CSIO mode, the DPU's channel, with its own chip
+ *    select, GPIO 0xD0002020 bit 0 (low = selected; AfPPUDriver object
+ *    +0x14, FUN_40076374). Frames as on B's PPU link (sensor.c): an 8-byte
+ *    header (00 00 = write, else read; the register address LE at +2), then
+ *    the data, u16 LE; a read sends the header, then 0x80-byte chunks of
+ *    dummy bytes whose replies are the data (FUN_40076374, FUN_40075c78).
+ *  - A starts the conversion by writing register 0x100010 with bit 0 set
+ *    (and 0x100012; FUN_4005f0c0), stops it with bit 0 clear (FUN_4005f0cc).
+ *  - AD1 ends when GPIO 0xD0002000 bit 4 (the PPU's INT1 line, also EXIU ch
+ *    0x1C, GIC 0xD8) is set, AD0 when it is clear again; A waits 30 ms for
+ *    each (AfSensorReadout FUN_400a250c, AD1 first, else asserts at
+ *    AfSensorReadout.cpp:1138).
+ *  - A then reads AD1 from 0x128000 (7 zones of 0x268 bytes from 0x1C,
+ *    0x2A0 apart, into 0x0100C370) and AD0 from 0x110000 (5 zones of 0x4A4
+ *    bytes from 0x38, 0x510 apart; into 0x0100A000) (FUN_400a22ec).
+ * ponytail: the line rises AF_PPU_AD_NS after the start and falls as long
+ * again after (on EXIU ch 0x1C as well, which A's INT1 handler FUN_400a20ac
+ * follows, re-arming the trigger level for the other edge). The KP's pixel
+ * layout (its zone pairs) is not decoded: the lines show the K-1 II's
+ * picture (af_pixel), so the KP's defocus is not yet the scene's.
+ */
+#define AF_PPU_AD_NS 1000000            /* INF: per line, a calibration knob */
+
+static uint8_t af_ppu_hdr[8];
+static unsigned af_ppu_pos;
+static uint32_t af_ppu_addr;
+static bool af_ppu_lvl;                 /* the INT1 line */
+static int af_ppu_edges;                /* edges still to come */
+static QEMUTimer *af_ppu_tm;
+
+bool pentax_afppu_selected(void)
+{
+    return pentax_body->af_ppu && pentax_d0 &&
+           !(PENTAX_GPIO(0xD0002020) & 1);
+}
+
+void pentax_afppu_cs(void)
+{
+    af_ppu_pos = 0;
+}
+
+bool pentax_afppu_line(void)
+{
+    return af_ppu_lvl;
+}
+
+static void af_ppu_set(bool l)
+{
+    bool old = af_ppu_lvl;
+
+    af_ppu_lvl = l;
+    pentax_exiu_input(PENTAX_EXIU_AFPPU, old, l);
+}
+
+static void af_ppu_edge(void *opaque)
+{
+    af_ppu_set(!af_ppu_lvl);
+    if (--af_ppu_edges > 0) {
+        timer_mod(af_ppu_tm,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AF_PPU_AD_NS);
+    }
+}
+
+uint8_t pentax_afppu_xfer(uint8_t out)
+{
+    uint32_t a;
+    uint8_t v = 0;
+
+    if (af_ppu_pos < 8) {
+        af_ppu_hdr[af_ppu_pos++] = out;
+        af_ppu_addr = ldl_le_p(af_ppu_hdr + 2);
+        return 0;
+    }
+    a = af_ppu_addr++;
+    af_ppu_pos++;
+    if (!af_ppu_hdr[0]) {                               /* a write */
+        if (a == 0x100010 && (out & 1)) {             /* AD start */
+            if (!af_ppu_tm) {
+                af_ppu_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_ppu_edge,
+                                         NULL);
+            }
+            af_ppu_set(false);
+            af_ppu_edges = 2;
+            timer_mod(af_ppu_tm,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AF_PPU_AD_NS);
+            pentax_af_motor();
+            af_img = af_pos;
+        }
+        return 0;
+    }
+    if ((a >= 0x110000 && a < 0x112370) || (a >= 0x128000 && a < 0x129260)) {
+        int l = a >= 0x128000;
+        uint16_t px = af_pixel(l, (a - (l ? 0x128000 : 0x110000)) / 2);
+
+        v = a & 1 ? px >> 8 : px;
+    }
+    return v;
+}

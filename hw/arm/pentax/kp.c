@@ -161,6 +161,7 @@ static const PentaxBody kp_body = {
      */
     .ae_afe_spi = true,
     .ae_ppu_wd = true,
+    .af_ppu = true,             /* the AF readout (af.c) */
     /*
      * ponytail: fitted, the calibration knob: P at scene-ev 0 meters the
      * as-shot EV (scene.jpg: EV 13, P 1/320 F7.1 ISO 200).

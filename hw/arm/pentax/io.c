@@ -81,7 +81,8 @@ static struct {
  * PentaxBody.lv_exiu_pulse) and ch 7 (the KP's PPU INT0, AE wave detection
  * done, PentaxBody.ae_ppu_wd) have a wire, and ch 0x10 (the AF motor's
  * encoder edges, af.c; A polls its raw bit, and unmasks it for GIC 0xBC in
- * the drives where AfMotor counts each pulse).
+ * the drives where AfMotor counts each pulse) and ch 0x1C (the KP's PPU
+ * INT1, AF AD end, af.c).
  */
 #define PENTAX_EXIU_SSHS 0x11
 #define PENTAX_EXIU_RSHS 0                /* SRIC Rshs, GIC 0xAC */
@@ -92,7 +93,7 @@ static void pentax_exiu_update(void)
     static const uint8_t ch[] = { PENTAX_EXIU_SSHS, PENTAX_EXIU_RSHS,
                                   PENTAX_EXIU_AE,
                                   PENTAX_EXIU_PPU, PENTAX_EXIU_INT0,
-                                  PENTAX_EXIU_AFM };
+                                  PENTAX_EXIU_AFM, PENTAX_EXIU_AFPPU };
 
     for (int i = 0; i < ARRAY_SIZE(ch); i++) {
         qemu_set_irq(pentax_irq(ch[i] < 20 ? 0xAC + ch[i] : 0xBC + ch[i]),
@@ -108,7 +109,7 @@ void pentax_exiu_pulse(int ch)
 }
 
 /* a wired input on EXIU channel ch changed (or re-armed: old == new) */
-static void pentax_exiu_input(int ch, bool old, bool new)
+void pentax_exiu_input(int ch, bool old, bool new)
 {
     uint32_t b = 1u << ch;
     bool hi = pentax_exiu[0x14 / 4] & b;
@@ -143,6 +144,11 @@ static void pentax_exiu_write(void *opaque, hwaddr addr, uint64_t val,
             bool rshs = PENTAX_GPIO(0xD000202C) & 4;   /* Mrhs echo */
 
             pentax_exiu_input(PENTAX_EXIU_RSHS, rshs, rshs);
+        }
+        if (pentax_body->af_ppu) {
+            bool l = pentax_afppu_line();
+
+            pentax_exiu_input(PENTAX_EXIU_AFPPU, l, l);
         }
     } else if (addr != 0x08 && addr != 0x0C) {
         pentax_exiu[addr / 4] = val;
@@ -485,6 +491,9 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
 
     if (pa == 0xD0002000) {
         word = (word & ~0x20u) | (pentax_gpkeys & 1 ? 0x20 : 0);  /* SwR */
+        if (pentax_body->af_ppu) {
+            word = (word & ~0x10u) | (pentax_afppu_line() ? 0x10 : 0);
+        }
     } else if (pa == 0xD0002034) {
         word = (word & ~2u) | (pentax_gpkeys & 2);             /* AF start */
     } else if (pa == 0xD0002010 && pentax_body->sric) {
@@ -814,6 +823,14 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
     if (pa == 0x2C014044 || pa == 0x2C014084 ||
         ((pa == 0x2C014054 || pa == 0x2C014094) && (val & 0x40))) {
         pentax_udc[pa >= 0x2C014080] = 0;   /* UDC reload / count clear */
+    }
+    if ((pa & ~3ULL) == 0xD0002020) {
+        static uint32_t last = 1;
+
+        if (last & ~PENTAX_GPIO(0xD0002020) & 1) {
+            pentax_afppu_cs();          /* A's PPU chip select falls */
+        }
+        last = PENTAX_GPIO(0xD0002020);
     }
     if ((pa & ~3ULL) == 0xD0002038 &&
         ((cs0 ^ PENTAX_GPIO(0xD0002038)) & 0x04)) {

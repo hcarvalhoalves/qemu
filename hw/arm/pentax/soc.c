@@ -269,7 +269,7 @@ typedef struct {
     uint8_t r[16];
     bool tx_busy, fdrq;
     unsigned rx_cnt, rx_head;
-    uint8_t rx[64];             /* RX FIFO */
+    uint8_t rx[128];            /* RX FIFO: A's PPU reads 0x80 at once */
     QEMUTimer *t;
     qemu_irq irx, itx;
     CharFrontend *chr;
@@ -308,7 +308,7 @@ static uint64_t pentax_uart_read(void *opaque, hwaddr addr, unsigned size)
             b = (b & ~7) | (u->rx_cnt ? 4 : 0) | (u->tx_busy ? 0 : 3);
         } else if (o == 4) {
             if (u->rx_cnt) {
-                b = u->rx[u->rx_head++ % 64];
+                b = u->rx[u->rx_head++ % 128];
                 u->rx_cnt--;
             } else {
                 b = 0;
@@ -363,13 +363,15 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                 uint8_t in =
                     u == &pentax_uart[2] && !sric ? pentax_mcu_xfer(b) :
                     sric ? pentax_sric_xfer(b) :
+                    u == &pentax_uart[1] && pentax_afppu_selected() ?
+                    pentax_afppu_xfer(b) :
                     u == &pentax_uart[1] ? pentax_dpu_xfer(b) :
                     u == &pentax_uart[3] && pentax_m100_selected() ?
                     pentax_m100_xfer(b) :
                     u == &pentax_uart[0] ? pentax_lens_xfer(b) : 0;
 
-                if (u->rx_cnt < 64 && (!sric || u->r[1] & 2)) {
-                    u->rx[(u->rx_head + u->rx_cnt++) % 64] = in;
+                if (u->rx_cnt < 128 && (!sric || u->r[1] & 2)) {
+                    u->rx[(u->rx_head + u->rx_cnt++) % 128] = in;
                 }
             }
             u->tx_busy = true;
@@ -408,7 +410,7 @@ static void pentax_uart_rx(void *opaque, const uint8_t *buf, int size)
 {
     PentaxUart *u = opaque;
 
-    u->rx[u->rx_head % 64] = buf[0];
+    u->rx[u->rx_head % 128] = buf[0];
     u->rx_cnt = 1;
     pentax_uart_update(u);
 }
