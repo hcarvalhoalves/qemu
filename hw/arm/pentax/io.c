@@ -207,9 +207,20 @@ static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
  *       byte2 = dial delta (A stores it negated), byte3 = 0.
  *  0x58 PowerOn, 2 bytes, items @0x40a52e8c: all 0 = power on factor 0,
  *       dsp off factor 0, no SD valid, no interval (likely: cold start).
- *  0x4E Version (11), 0x40 State (3), 0x47 aperture (4), 0x51/0x5E/0x5F
- *       debug/GPS (39/39/26): zeros (only displayed: DebugService
- *       FUN_4050fd7c "CPU VER", PTP FUN_408c61a8) - speculative content.
+ *  0x4E Version (11), 0x40 State (3), 0x47 aperture (4), 0x51 (39): zeros.
+ *  0x5E built-in GPS information (39; B CpuInfoService slot +0x64, notify
+ *       0xA0006 -> BuiltInGpsInformationService FUN_403aa6ec): ignored
+ *       unless byte 0 == 0; bytes 3-6 latitude, 7-10 longitude (bit 31 =
+ *       sign, ids 0/3; 31-bit magnitude, ids 1/4; ImageHistoryWriter reads
+ *       ids 1/0 and 4/3), byte 2 status (ids 7 = bits 7-6, 8 = bits 5-0;
+ *       field table 0x40A52648). Units and status codes not decoded.
+ *  0x5F GPS log record (26; slot +0x6C, notify 0xA0007 ->
+ *       BuiltInGpsManagementService FUN_40247918): u16 index (0xFFFF = end
+ *       of log) + 24-byte record into an 8000-entry log.
+ *  0x7E GpsControl return (5): B CpuInstructionService FUN_402dc10c sends
+ *       instruction 0x7E (4 bytes: 0 = power 0/1/2, 2/7 = read 4 bytes,
+ *       4, 5 = read 2) and waits 2 s for this reply.
+ *  All zero today (no fix, empty log).
  * Which commands are answered and with how many bytes is per body
  * (PentaxBody.mcu; the K-1 II lengths are the ones above).
  */
@@ -657,8 +668,8 @@ uint8_t pentax_dpu_xfer(uint8_t out)
  * >= 150 ms, A scans about every 42 ms. Playback (sw_disp 0x2f) is a
  * sub-MCU switch: CpuSwitch byte 0 bit 2 (location table 0x40A51D44:
  * SwitchInfo byte 12 mask 0x04, via B FUN_405f710c and A FUN_400bf2dc);
- * each change pushes a 0x41 frame. Not wired: the other sub-MCU switches
- * (light, GPS).
+ * each change pushes a 0x41 frame (so does the K-1 II's GPS button, bit 6).
+ * Not wired: the light switch (sw_light 0x30, bit 5).
  */
 static int16_t pentax_udc[2];
 
@@ -725,6 +736,7 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
 {
     int q = qemu_input_key_value_to_qcode(evt->u.key.data->key);
     bool down = evt->u.key.data->down;
+    uint8_t sw0 = pentax_mcu_sw[0];
     int i, dig = q == Q_KEY_CODE_0 ? 0 :
                  q >= Q_KEY_CODE_1 && q <= Q_KEY_CODE_9 ? q - Q_KEY_CODE_1 + 1
                                                         : -1;
@@ -741,7 +753,7 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
     for (i = 0; i < pentax_body->nkeys; i++) {
         pentax_key(&pentax_body->keys[i], q, down);
     }
-    if (q == Q_KEY_CODE_P) {    /* sub-MCU switch: push a CpuSwitch frame */
+    if (pentax_mcu_sw[0] != sw0) {  /* sub-MCU switch: push a CpuSwitch frame */
         pentax_mcu_info(0x41);
         if (!(PENTAX_GPIO(0xD000202C) & 0x20)) {
             pentax_mcu_sshs(true);                /* poll me */

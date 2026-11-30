@@ -15,7 +15,10 @@
  * A's debug command FUN_400c0208 "emulate AFMode switch" sets id 8);
  * row 1 bit 1 the still/movie lever (id 0xC = bitmap byte 1 bit 7, set by
  * A's "emulate Movie switch" FUN_400c0290; V toggles it, set: movie live
- * view); row 2 bit 4 erase; reg 1 bit 2 ISO.
+ * view); row 2 bit 4 erase; reg 1 bit 2 ISO. H = the GPS button, sw_gps
+ * 0x31: SwitchInfo byte 12 bit 6 (location table), which A FUN_400bf2dc
+ * copies from CpuSwitch byte 0, so sub-MCU byte 0 bit 6 (active low; A's
+ * "emulate GPS switch" FUN_400c1410 sets id 0x31).
  * Mode dial: DPU row 2 bits 0-3 (valid 1-3, 5-15, FUN_4041b7c8). A's
  * "emulate Mode Dial" (FUN_400be1d0) names the codes, the KP's set: P 1,
  * Sv 5, Tv 7, Av 6, TAv 14, M 15 (the boot code), B 13, USER1-5 2, 10, 11,
@@ -35,6 +38,7 @@ static const PentaxKey k1ii_keys[] = {
     { Q_KEY_CODE_O,           PK_REG1, 0x04 },  /* ISO */
     { Q_KEY_CODE_J,           PK_ROW1, 0x04, true },    /* AF/MF lever */
     { Q_KEY_CODE_V,           PK_ROW1, 0x02, true },    /* still/movie */
+    { Q_KEY_CODE_H,           PK_MCUSW0, 0x40 },        /* GPS */
 };
 
 static const uint8_t k1ii_md[10] = { 10, 1, 5, 7, 6, 14, 15, 13, 12, 2 };
