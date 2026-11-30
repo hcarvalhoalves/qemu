@@ -1599,8 +1599,9 @@ static uint32_t pentax_ahip_step(int k)
  * LUT are left to the library's own check), upright and frontal only, the
  * whole frame (not the +0x1C-0x30 windows), a stride of 1/16 of the side
  * (at least 2, its phase alternating per search), at most 256 windows
- * passing and 32 candidates; about 10 ms of host time per search at
- * 320 x 208. The engine's own tables (+0x2000-0xAA7F, a smaller binarised
+ * passing and 32 candidates, at most PENTAX_FD_NS steps (the firmware
+ * programs 23, about 10 ms of host time per search at 320 x 208; the cost
+ * is steps x windows x 100 weaks, all inside the MMIO write). The engine's own tables (+0x2000-0xAA7F, a smaller binarised
  * cascade) are not used. Upgrade: model the engine (ARCHITECTURE.md, AHIP).
  */
 static const int8_t pentax_fd_terms[11][16][5] = {
@@ -1667,6 +1668,7 @@ static int pentax_fd_cmp(const void *a, const void *b)
 
 #define PENTAX_FD_NW 100
 #define PENTAX_FD_NC 256
+#define PENTAX_FD_NS 32
 
 static void pentax_ahip_detect(uint32_t nsteps)
 {
@@ -1716,7 +1718,7 @@ static void pentax_ahip_detect(uint32_t nsteps)
             i2[o] = p * p + i2[o - 1] + i2[o - w - 1] - i2[o - w - 2];
         }
     }
-    for (k = 0; k < nsteps; k++) {
+    for (k = 0; k < MIN(nsteps, PENTAX_FD_NS); k++) {
         int64_t st = pentax_ahip_step(k), side = 1 + st * 21 / 1024;
         int d = MAX(2, side / 16), o = phase & 1 ? d / 2 : 0;
         int off[PENTAX_FD_NW][16];
@@ -1865,7 +1867,7 @@ static void pentax_ahip_frame(void)
     sum = g_new(uint32_t, w1 ?: 1);
     out = g_malloc(w ?: 1);
     pentax_ahip_yw = pentax_ahip_yh = 0;
-    if (w1 >= w && h1 >= h && w <= 1024 && h <= 1024) {
+    if (w1 >= w && h1 >= h && w <= 1024 && h <= 1024 && w1 <= 8192) {
         pentax_ahip_y = g_realloc(pentax_ahip_y, w * h);
         pentax_ahip_yw = w;
         pentax_ahip_yh = h;
