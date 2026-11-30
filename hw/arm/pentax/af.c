@@ -272,13 +272,20 @@ void pentax_af_motor(void)
  * 4000 pulses/s that is up to 20 pulses off, which a stopped measurement
  * corrects. Calibration knobs: AF_PD_K, AF_PD_0, AF_SUBLINE, AF_LINE1,
  * AF_GAP, AF_KNOT.
+ * FACT (traced: the per-area result byte FUN_4007A940 copies, +2, which
+ * FUN_40033D20 tests for area 0x5D): with a knot every 6 blocks A judged 26
+ * of the 90 areas it computes unreliable at rest, among them both of the
+ * Spot point's (0xC, 0x28), so in Spot the selected result (0x5D) was
+ * never valid: no in-focus test (FUN_40044F58), no confirmation, and AF-C
+ * never measured again after its first drive. With 3 only 2, 7, 0xC, 0x11
+ * and 0x16 are, and Spot selects 0x28. INF: A wants detail at a few blocks.
  */
 #define AF_PD_K    0.0027               /* blocks of phase per AF pulse */
 #define AF_PD_0    0.055                /* phase at focus, blocks */
 #define AF_SUBLINE 50                   /* texture columns per sub-line */
 #define AF_LINE1   1000                 /* line 1's texture offset */
 #define AF_GAP     0x3C0                /* raw level of the gaps */
-#define AF_KNOT    6                    /* texture knot spacing, blocks */
+#define AF_KNOT    3                    /* texture knot spacing, blocks */
 
 /* Aperiodic texture (value noise, a knot every AF_KNOT columns), +-250 */
 static double af_texture(double x)
