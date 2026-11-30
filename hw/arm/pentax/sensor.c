@@ -110,7 +110,6 @@ static const struct {
 static uint32_t pentax_nrf[2];
 static QEMUTimer *pentax_nr_t[2];
 
-
 static void pentax_sensor_update(void)
 {
     uint32_t pro = 0;
@@ -138,33 +137,6 @@ static void pentax_nr_done(void *opaque)
 
     pentax_nrf[i] |= pentax_nr[i].done;
     pentax_sensor_update();
-}
-
-/* row()'s YCbCr as semi-planar: Y at ya, Cb,Cr pairs at ca (4:2:x) */
-static void pentax_put_ycc(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
-                           int w, int h, bool c420,
-                           void (*row)(int y, int w, int h, uint8_t *ycc))
-{
-    int x, y;
-    g_autofree uint8_t *ycc = NULL, *yl = NULL, *cl = NULL;
-
-    if (!w || w > 8192 || !h) {
-        return;
-    }
-    ycc = g_malloc(w * 3);
-    yl = g_malloc(w);
-    cl = g_malloc(w);
-    for (y = 0; y < h; y++) {
-        row(y, w, h, ycc);
-        for (x = 0; x < w; x++) {
-            yl[x] = ycc[3 * x];
-            cl[x] = ycc[3 * (x & ~1) + 1 + (x & 1)];    /* Cb, Cr pairs */
-        }
-        PENTAX_WR(ya + (hwaddr)y * yp, yl, w);
-        if (!c420 || !(y & 1)) {
-            PENTAX_WR(ca + (hwaddr)(c420 ? y / 2 : y) * cp, cl, w & ~1);
-        }
-    }
 }
 
 /* ---- CIS register link and exposure ------------------------------------
@@ -398,7 +370,6 @@ static double pentax_still_k(void)
     return e;
 }
 
-
 /*
  * LV zoom: the part of the picture the IZA LV job shows (pentax_lv_window),
  * as fractions u0, v0, du, dv of its width and height.
@@ -409,7 +380,6 @@ static bool pentax_lv_zoomed(void)
 {
     return pentax_lv_win[2] < 1 || pentax_lv_win[3] < 1;
 }
-
 
 static void pentax_sraw_readout(int n)
 {
@@ -968,6 +938,32 @@ static void pentax_lv_window(void)
     }
 }
 
+/* pentax_lv_raw_row()'s YCbCr as semi-planar: Y at ya, Cb,Cr pairs at ca (4:2:0) */
+static void pentax_put_ycc(hwaddr ya, uint32_t yp, hwaddr ca, uint32_t cp,
+                           int w, int h)
+{
+    int x, y;
+    g_autofree uint8_t *ycc = NULL, *yl = NULL, *cl = NULL;
+
+    if (!w || w > 8192 || !h) {
+        return;
+    }
+    ycc = g_malloc(w * 3);
+    yl = g_malloc(w);
+    cl = g_malloc(w);
+    for (y = 0; y < h; y++) {
+        pentax_lv_raw_row(y, w, h, ycc);
+        for (x = 0; x < w; x++) {
+            yl[x] = ycc[3 * x];
+            cl[x] = ycc[3 * (x & ~1) + 1 + (x & 1)];    /* Cb, Cr pairs */
+        }
+        PENTAX_WR(ya + (hwaddr)y * yp, yl, w);
+        if (!(y & 1)) {
+            PENTAX_WR(ca + (hwaddr)(y / 2) * cp, cl, w & ~1);
+        }
+    }
+}
+
 /*
  * The job's output window: slot 12's list words 7/8 = x1 << 16 | x0,
  * y1 << 16 | y0 after the 0x110A0020 header (as the resize's slot 29,
@@ -991,8 +987,7 @@ void pentax_lv_picture(void)
     pentax_put_ycc(PENTAX_IZA(0x264) + y0 * PENTAX_IZA(0x250) + x0,
                    PENTAX_IZA(0x250),
                    PENTAX_IZA(0x268) + y0 / 2 * PENTAX_IZA(0x254) + x0,
-                   PENTAX_IZA(0x254), sz & 0xFFFF, sz >> 16 & 0x3FFF, true,
-                   pentax_lv_raw_row);
+                   PENTAX_IZA(0x254), sz & 0xFFFF, sz >> 16 & 0x3FFF);
     cpu_enable_ticks();
 }
 
@@ -1057,7 +1052,6 @@ static void pentax_aeawb(void)
     int sh = PENTAX_W20(0x20045018) & 0xF;
     g_autofree uint16_t *l0 = mem ? g_new(uint16_t, pw) : NULL;
     g_autofree uint16_t *l1 = mem ? g_new(uint16_t, pw) : NULL;
-
 
     if (!dst || !nv || !nh || !vw || !hw) {
         return;
@@ -1871,7 +1865,6 @@ void pentax_sensor_load(void)
 {
     MemoryRegion *mr = g_new(MemoryRegion, 1);
     size_t i;
-
 
     memory_region_init_io(mr, NULL, &pentax_mech_ops, NULL, "mech",
                           sizeof(pentax_mech));

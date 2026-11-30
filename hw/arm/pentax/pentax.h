@@ -233,7 +233,6 @@ extern uint32_t pentax_sraw_at;
 uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val);
 void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
 void pentax_sensor_load(void);
-
 void pentax_lv_picture(void);
 void pentax_ppu_txrx(void);
 

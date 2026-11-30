@@ -364,7 +364,6 @@ static void pentax_set_log(Object *obj, const char *v, Error **errp)
     pentax_mmio_log_path = *v ? g_strdup(v) : NULL;
 }
 
-
 static char *pentax_get_sraw(Object *obj, Error **errp)
 {
     return g_strdup(pentax_sraw_path ? pentax_sraw_path : "");
@@ -518,7 +517,6 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "scene-focus",
         "with af=1, the lens position at which the subject is sharp, in AF "
         "motor pulses from the infinity end (0-1200, default 400)");
-
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",
