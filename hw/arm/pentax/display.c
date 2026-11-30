@@ -334,6 +334,10 @@ static const GraphicHwOps pentax_lcd_gfx_ops = {
  *           only the sensor-raw encoder reads the result);
  *           slot 29 list words 7/8 = output window x1 << 16 | x0,
  *           y1 << 16 | y0 (a portrait image lands at x 200..519).
+ *           A movie's PXTH thumbnail: 1920x1088 format 5 -> 640x360
+ *           format 2, then JPEG-encoded as 4:2:0 (JPMODE 2), so formats 2
+ *           and 5 hold half as many CbCr lines (INF; the LV Vram, format
+ *           2, is written that way too).
  *           ponytail: the source is the whole port-0 size, so the
  *           thumbnail also takes the 16 pad columns and 32 lines below the
  *           720x480 preview (a thin band at its right and bottom; the real
@@ -363,13 +367,17 @@ static void pentax_iza_update(void)
  * a B2Y YW0 ring bank (0x20061240-0x2006124C; LV always reads bank 0, movie
  * others, INF the bank B2Y last wrote) to the Vram, so it is the sensor's
  * frame too. The B2Y window is the 16:9 band (K-1 II 2444 x 1374, KP
- * 2000 x 1126), the output 684 x 384 (pentax_lv_picture).
+ * 2000 x 1126), the output 684 x 384 (pentax_lv_picture). While a movie
+ * records, a resize (slots 7 + 29) from a YW0 bank also makes each H.264
+ * input frame (port 1 1920 x 1088 4:2:0 into the codec's input banks,
+ * K-1 II mmio log), so it is the sensor's frame as well.
  */
 static bool pentax_iza_from_yw0(void)
 {
+    bool job = PENTAX_IZA(0x80C + 0x20 * 5) || PENTAX_IZA(0x80C + 0x20 * 7);
     int i;
 
-    for (i = 0; PENTAX_IZA(0x80C + 0x20 * 5) && i < 4; i++) {
+    for (i = 0; job && i < 4; i++) {
         if (PENTAX_IZA(0x224) &&
             PENTAX_IZA(0x224) == PENTAX_W20(0x20061240 + 4 * i)) {
             return true;
@@ -410,18 +418,21 @@ static void pentax_iza_run(void)
             t[7] = t[8] = 0;
         }
         int f = PENTAX_IZA(0x200) >> 8 & 0xF, x0 = le32_to_cpu(t[7]) & 0xFFFF;
-        int y0 = le32_to_cpu(t[8]) & 0xFFFF;
+        int y0 = le32_to_cpu(t[8]) & 0xFFFF, f1 = PENTAX_IZA(0x240) >> 8 & 0xF;
+        /* formats 2 and 5 are 4:2:0: half the CbCr lines (INF) */
+        int c0 = f == 2 || f == 5 ? 2 : 1, c1 = f1 == 2 || f1 == 5 ? 2 : 1;
 
-        if (f != 4) {                           /* Y, or both (format 0) */
+        if (f != 4) {                           /* Y, or both */
             pentax_resample(PENTAX_IZA(0x224), PENTAX_IZA(0x210), w0, h0,
                             PENTAX_IZA(0x264) + y0 * PENTAX_IZA(0x250) + x0,
                             PENTAX_IZA(0x250), w1, h1, 1, 0);
         }
-        if (f != 6) {           /* CbCr; a format 0 port counts pixels */
-            pentax_resample(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0 / 2, h0,
-                            PENTAX_IZA(0x268) + y0 * PENTAX_IZA(0x254) +
-                            (f ? x0 * 2 : x0 & ~1), PENTAX_IZA(0x254),
-                            f ? w1 : w1 / 2, h1, 2, 0);
+        if (f != 6) {   /* CbCr; only a CbCr-only port counts pairs */
+            pentax_resample(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0 / 2,
+                            h0 / c0, PENTAX_IZA(0x268) + y0 / c1 *
+                            PENTAX_IZA(0x254) + (f == 4 ? x0 * 2 : x0 & ~1),
+                            PENTAX_IZA(0x254), f == 4 ? w1 : w1 / 2, h1 / c1,
+                            2, 0);
         }
     }
 }
