@@ -36,12 +36,17 @@
  * 1 ms is 27000 counts), with the clock select (control bits 11-10) as
  * /1, /4, /16, /64: 185 ns per pixel, 1.08 ms per line at cycle 4.
  * ponytail: pixels are made lazily on each access to UDC1 / ch5 / ch6 /
- * the pixel clock and at the compare. The count stops at the compare while
- * its interrupt is pending, standing in for A's handler stopping the clock
- * (QEMU's timer and interrupt latency is tens of microseconds; the
- * handler, FUN_400838D8, asserts at AfSensorReadout.cpp:337 and cuts the
- * readout when the count is past the zone end or more than 0xA2 short of
- * it). UDC3 raises no interrupt.
+ * the pixel clock and at the compare. The count stops at the compare (with
+ * its interrupt enabled) until A next writes the pixel clock's control,
+ * standing in for A's handler stopping the clock at once: the handler,
+ * FUN_400838D8, asserts at AfSensorReadout.cpp:337 and cuts the readout
+ * when the count is past the zone end or more than 0xA2 short of it.
+ * F (UDC1 write log): A's interrupt entry clears the compare flag before
+ * the handler stops the clock; between the two QEMU let 13-60 us of
+ * virtual time pass (host latency, the other vCPU's slice), 70-300 pixels,
+ * which was the assertion and, with the DMA zone set from that count, the
+ * AF_SENSOR_READ_ERROR / AF_DMAC_TRANSFER_ERROR (a zone never finished).
+ * UDC3 raises no interrupt.
  * F: with one pixel per microsecond whatever the PWM did (before), the
  * readouts A makes while the lens drives (only the Spot area's zones, area
  * 0x28 without 0xC) read hundreds to thousands of units off, also with the
@@ -74,6 +79,7 @@ static AfUdc af_udc[2] = { { 0x2C014020 }, { 0x2C014060 } };
 static QEMUTimer *af_tm;
 static int64_t af_t0;                   /* virtual ns of pixel count 0 */
 static double af_px = 5e9 / AF_PCLK_HZ; /* ns per pixel, now */
+static bool af_hold;            /* at the compare until A stops the clock */
 
 /* n counts (signed) on u while it runs; flags and registers follow */
 static void af_udc_count(AfUdc *u, int n)
@@ -88,6 +94,7 @@ static void af_udc_count(AfUdc *u, int n)
     if (n > 0 ? ((rcr - c - 1) & 0xFFFF) < (uint32_t)n
               : ((c - rcr - 1) & 0xFFFF) < (uint32_t)-n) {
         u->cmpf = true;
+        af_hold = u == &af_udc[0] && (csr & 0x40);
     }
     W(u->base, u->cnt);
     W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 1 : 2));
@@ -369,7 +376,7 @@ static void af_clock(uint32_t n)
     AfUdc *u = &af_udc[0];
     int ch;
 
-    while (u->cnt < n && !(u->cmpf && (R(u->base + 0xC) & 0x40))) {
+    while (u->cnt < n && !af_hold) {
         for (ch = 0; ch < 2; ch++) {
             hwaddr c = AF_DMA + 0x10 * ch;
             uint32_t a = R(c), d = R(c + 0xC);
@@ -469,6 +476,7 @@ void pentax_af_wr(hwaddr pa)
         static uint32_t seen_focus;
         double d;
 
+        af_hold = false;
         pentax_af_motor();
         af_img = af_pos;
         d = af_phase();
@@ -480,6 +488,9 @@ void pentax_af_wr(hwaddr pa)
             seen = round(af_img);
             seen_focus = pentax_af_focus;
         }
+    }
+    if (pa == AF_PXCLK + 0xC) {
+        af_hold = false;                /* A's handler stopped the clock */
     }
     if (!i) {
         af_px = ((R(AF_PXCLK + 4) & 0xFFFF) + 1.0) *
