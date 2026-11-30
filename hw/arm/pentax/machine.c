@@ -513,8 +513,8 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "af",
         "1 = AF hardware: the M100 AF sensor and its line-sensor readout, "
         "A's 1 ms AF tick, the body AF motor and an F 50mm F1.4 AF lens "
-        "(AF-S focuses on scene-focus; AF-C and focus-priority release "
-        "do not work yet); "
+        "(K-1 II: AF-S and AF-C focus on scene-focus, the AF beep plays, "
+        "focus-priority release waits for focus); "
         "0 (default) = no AF sensor and an A lens, MF only");
     object_class_property_add_uint32_ptr(oc, "scene-focus", &pentax_af_focus,
                                          OBJ_PROP_FLAG_READWRITE);
