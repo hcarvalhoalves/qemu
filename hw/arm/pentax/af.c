@@ -195,28 +195,37 @@ void pentax_af_motor(void)
  * by block (FUN_40087FD0): a block is one image column, its 18 pixels two
  * halves of 9 sub-lines; it inverts each pixel (0x3FF - black - raw) and
  * corrects it per pixel and row (tables blank, 0xFF, on these bodies).
- * Line 1 enters the defocus too.
+ * Line 1 (0x0100CD90) is read with the same block index, three line types
+ * in its sub-lines (FUN_4008B6F4): 2 (sub-lines 2-6, zones 0x400FDDFD: 7,
+ * 35, 35, 14, 35, 35, 163 blocks), 3 (0 and 8, 0x400FDDF8: 31, 22, 62, 22,
+ * 187) and 4 (1 and 7, 0x400FDE04: 20, 22, 22, 40, 22, 22, 176); in each
+ * the side 1 zone starts 84 blocks after its side 0 zone. A's correction
+ * (FUN_40079F70) adds per-area offsets to the correlation shift; one of
+ * them is (thermistor - 25 C) x a per-area factor (FUN_40079D60). The
+ * defocus drives pulses = defocus x AfPulse +0x62 >> 8 (FUN_40058A78;
+ * 0x128 with this lens) and AF-S is in focus when the Spot defocus is
+ * within the focus width (8; FUN_40044F58, AfAccessor +0xB3).
  * ponytail: every image pair sees the same texture along the blocks, side 0
  * shifted by +d/2 and side 1 by -d/2 blocks, d = AF_PD_K x (lens -
- * subject); sub-line j reads it AF_SUBLINE columns further, both halves
- * alike, line 1 (split in halves the same way) AF_LINE1 further; gaps read
- * AF_GAP (black once inverted). With this, A's Spot defocus
- * (SetBackupDefocusData, FUN_40034c1c, area 0x5D) grows linearly, about 330
- * units per block of d (lens at rest), and a half-press first drives the
- * lens towards the subject; the sign of d was chosen for that. Ceiling:
- * nothing consistent for |d| below about one block (20 pulses), so AF-S
- * does not settle on the subject, and the per-pixel calibration is blank;
- * a sub-block phase picture needs the per-sub-line geometry, not known
- * yet. The whole line sees the
+ * subject) + AF_PD_0; sub-line j reads it AF_SUBLINE columns further, both
+ * halves alike, line 1 (sides split at block 84) AF_LINE1 further; gaps
+ * read AF_GAP (black once inverted). A's Spot defocus (SetBackupDefocusData
+ * FUN_40034C1C, area 0x5D), lens at rest, is then linear through 0, about
+ * 310 units per block, every area with the same sign. AF_PD_K makes A's
+ * pulse conversion land on the subject (about 1 pulse per pulse); AF_PD_0 is
+ * the phase where A's corrected defocus is 0 (it reads -17 at d = 0).
+ * Ceiling: one smooth texture, no blur, blank per-pixel calibration (0xFF).
+ * The whole line sees the
  * lens where it was when its readout started (UDC1 count reset, af_img):
  * with each pixel's own position, the defocus read while the lens ran at
  * full speed was garbage (thousands of units). ponytail: A captures the
  * motor count at the integration start (FUN_4005A22C), 1.5-5 ms before; at
  * 4000 pulses/s that is up to 20 pulses off, which a stopped measurement
- * corrects. Calibration knobs: AF_PD_K, AF_SUBLINE, AF_LINE1, AF_GAP,
- * AF_KNOT.
+ * corrects. Calibration knobs: AF_PD_K, AF_PD_0, AF_SUBLINE, AF_LINE1,
+ * AF_GAP, AF_KNOT.
  */
-#define AF_PD_K    0.05                 /* blocks of phase per AF pulse */
+#define AF_PD_K    0.0027               /* blocks of phase per AF pulse */
+#define AF_PD_0    0.055                /* phase at focus, blocks */
 #define AF_SUBLINE 50                   /* texture columns per sub-line */
 #define AF_LINE1   1000                 /* line 1's texture offset */
 #define AF_GAP     0x3C0                /* raw level of the gaps */
@@ -233,12 +242,18 @@ static double af_texture(double x)
     return a + (b - a) * t * t * (3 - 2 * t);
 }
 
+/* the phase difference d the line being read shows, in blocks */
+static double af_phase(void)
+{
+    return AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)) + AF_PD_0;
+}
+
 static uint16_t af_pixel(int l, uint32_t p)
 {
     static const uint8_t seg[13] = {
         12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12,
     };
-    double d = AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)), x;
+    double d = af_phase(), x;
     uint32_t b = p / 18, o = 0;
     int s = 0, side;
 
@@ -371,7 +386,7 @@ void pentax_af_wr(hwaddr pa)
 
         pentax_af_motor();
         af_img = af_pos;
-        d = AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL));
+        d = af_phase();
         if (round(af_img) != seen || pentax_af_focus != seen_focus) {
             qemu_log("pentax-af: %.3f s sensor reads: lens %.0f, subject %u, "
                      "phase %+.2f blocks (%+.0f px)\n",
