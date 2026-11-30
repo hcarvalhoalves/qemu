@@ -108,8 +108,16 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * (EIRAWREQSTA bit 16, vtable FUN_40017a10) and clears it (FUN_40017a28);
  * if no edge was seen while the count moved for 20 ms (30 in some modes,
  * FUN_40050858) it stops the drive as stalled (FUN_40050928 ->
- * FUN_4005081c). AfMotor takes up gear backlash before it stops: a drive of
- * 0x17 pulses back after each move (AfBacklashDriveSequence FUN_4005258c).
+ * FUN_4005081c; AfMotor +0x59, which ends AfControl's sequence through
+ * FUN_4002C894).
+ * In the drives where AfMotor counts each pulse itself (+0x74 = 4) it
+ * unmasks EXIU ch 0x10 (edge) and handles GIC 0xBC (OnInterrupt
+ * FUN_40051634 -> FUN_40051124: re-drive, stall clock +0xA8); the end of
+ * a drive (timer ch2 underflow, GIC 0x82, +0x4D) is acted on only at the
+ * next edge, and in the backlash drive (+0x74 = 5) only if PWM control
+ * bit 4 is set (FUN_400405B8 / FUN_400405C0). AfMotor takes up gear
+ * backlash before it stops: a drive of 0x17 pulses back after each move
+ * (AfBacklashDriveSequence FUN_4005258c).
  * Near the end of a drive AfMotor loads UDC3 with twice the pulses to go,
  * +2N for direction 1 and -2N for direction 0 (FUN_40050564), checks the
  * count direction (FUN_40040870: 2 for direction 1, 1 for direction 0) and
@@ -120,20 +128,39 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * drives by the fraction of time it is not at it; ch1 (direction 1) moves
  * the lens towards the closest-focus end; the encoder is on the motor, so
  * the lens follows it through AF_BACKLASH pulses of dead band.
- * ponytail: no inertia or load; constant speed per drive fraction
- * (AF_MOTOR_PPS), hard stops at 0 and AF_TRAVEL. The calibration knobs are
- * AF_MOTOR_PPS, AF_TRAVEL, AF_BACKLASH and AF_PD_K (below).
+ * INF: without inertia the motor stopped dead on the brake: no edge followed
+ * the end of a drive, so AfMotor never ended it (PWM_DRIVE_ERROR, AF-S
+ * stuck mid-way); without edges between register accesses the stall clock
+ * ran out (drives cut after about 20 ms).
+ * ponytail: first-order speed, AF_TAU driving and AF_TAU_BRAKE braking (no
+ * load, no coasting state); the speed a drive fraction gives is
+ * AF_MOTOR_PPS; hard stops at 0 and AF_TRAVEL; a timer turns the encoder
+ * at each pulse while the motor moves. The calibration knobs are
+ * AF_MOTOR_PPS, AF_TRAVEL, AF_BACKLASH, AF_TAU, AF_TAU_BRAKE and AF_PD_K
+ * (below). Ceiling: AfMotor's 1 ms loops run on the virtual clock; a host
+ * too busy to run the guest on time (several QEMUs on few cores) makes it
+ * see stalls and AF-S ends short.
  */
 #define AF_MOTOR_PPS 4000.0             /* pulses/s at full drive */
 #define AF_TRAVEL    1200               /* pulses, infinity to closest */
 #define AF_BACKLASH  23                 /* pulses of gear dead band */
+#define AF_TAU       0.003              /* s, speed time constant, driving */
+#define AF_TAU_BRAKE 0.0005             /* s, braking (both outputs equal) */
 uint32_t pentax_af_focus = 400;
 static double af_pos = AF_TRAVEL / 2, af_motor = AF_TRAVEL / 2;
 static double af_img = AF_TRAVEL / 2;   /* the lens the line being read sees */
 static int64_t af_mt;
 static double af_lastv, af_m0;       /* drive speed; motor at its start */
+static double af_v, af_l0, af_vmax;     /* speed; lens and top speed of a run */
+static int64_t af_t0run;
 
 static void af_irq(void);
+static QEMUTimer *af_mtm;
+
+static void af_motor_tick(void *opaque)
+{
+    pentax_af_motor();
+}
 
 static double af_drive(hwaddr pwm)
 {
@@ -154,27 +181,35 @@ void pentax_af_motor(void)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     double v = (af_drive(0x2C012010) - af_drive(0x2C012020)) * AF_MOTOR_PPS;
-    double m = af_motor + v * (now - af_mt) / NANOSECONDS_PER_SECOND;
+    double tau = v ? AF_TAU : AF_TAU_BRAKE;
+    double dt = af_mt ? (now - af_mt) / 1e9 : 0, e = exp(-dt / tau);
+    double m = af_motor + v * dt + (af_v - v) * tau * (1 - e), m0 = m;
     int n;
+
+    af_v = v + (af_v - v) * e;
 
     /* the lens follows the motor through the gear's dead band */
     af_pos = MAX(0.0, MIN((double)AF_TRAVEL, MAX(m - AF_BACKLASH, MIN(af_pos, m))));
     m = MAX(af_pos, MIN(af_pos + AF_BACKLASH, m));       /* stalls at the stops */
-    if (v * af_lastv > 0 && v != af_lastv) {
-        qemu_log("pentax-af: %.3f s motor speed %.0f pulses/s at lens %.0f\n",
-                 now / 1e9, fabs(v), af_pos);
-    } else if (af_lastv && v != af_lastv) {
-        qemu_log("pentax-af: %.3f s motor stops: lens %.0f, moved %+.0f "
-                 "pulses, %s\n", now / 1e9, af_pos, m - af_m0,
-                 af_pos == 0 || af_pos == AF_TRAVEL ? "stalled at the hard stop"
-                                                    : "commanded");
+    if (m != m0) {
+        af_v = 0;
+    }
+    /* one line per run that moved (register writes make 0-pulse blips) */
+    if (af_lastv && v * af_lastv <= 0 && fabs(m - af_m0) >= 1) {
+        qemu_log("pentax-af: %.3f s motor ran %s for %.0f ms, up to %.0f "
+                 "pulses/s: lens %.0f -> %.0f, moved %+.0f pulses%s\n",
+                 af_t0run / 1e9, af_lastv > 0 ? "near" : "far",
+                 (now - af_t0run) / 1e6, af_vmax, af_l0, af_pos, m - af_m0,
+                 af_pos == 0 || af_pos == AF_TRAVEL ? ", at the hard stop"
+                                                    : "");
     }
     if (v && v * af_lastv <= 0) {
-        qemu_log("pentax-af: %.3f s motor drives %s at %.0f pulses/s "
-                 "from lens %.0f\n", now / 1e9, v > 0 ? "near" : "far",
-                 fabs(v), af_pos);
         af_m0 = m;
+        af_l0 = af_pos;
+        af_t0run = now;
+        af_vmax = 0;
     }
+    af_vmax = MAX(af_vmax, fabs(v));
     af_lastv = v;
     n = floor(m) - floor(af_motor);
     if (af_mt && n) {
@@ -185,6 +220,18 @@ void pentax_af_motor(void)
     }
     af_motor = m;
     af_mt = now;
+    /* turn the encoder while the motor moves: an update at the next pulse */
+    if (v || fabs(af_v) > 1) {
+        double s = fabs(af_v) > 1 ? fabs(af_v) : fabs(v) / 4;
+        double to = af_v > 0 || (!af_v && v > 0) ? floor(m) + 1 - m
+                                                  : m - ceil(m) + 1;
+
+        if (!af_mtm) {
+            af_mtm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_motor_tick, NULL);
+        }
+        /* at the next pulse, at the speed of now */
+        timer_mod(af_mtm, now + MAX(10000, MIN(1e6, to / s * 1e9)));
+    }
 }
 
 /*
@@ -340,6 +387,10 @@ static int af_which(hwaddr pa)
         if (pa >= af_udc[i].base && pa < af_udc[i].base + 0x18) {
             return i;
         }
+    }
+    if (pentax_af && ((pa >= 0x2C012010 && pa < 0x2C012030) ||
+                      (pa >= 0x2C011020 && pa < 0x2C011030))) {
+        return 1;               /* the motor's PWM ch1 / ch2 and timer ch2 */
     }
     return pentax_af && pa >= AF_DMA && pa < AF_DMA + 0x20 ? 0 : -1;
 }
