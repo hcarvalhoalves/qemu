@@ -94,6 +94,20 @@ static bool pentax_b2y_busy;
 static bool pentax_vd_phase;
 static QEMUTimer *pentax_vd_t;
 static int64_t pentax_vd_t0;    /* first VD: origin of the 67 ms grid */
+
+/*
+ * The last grid point at or before now. Timers re-armed from now (+ 67 ms)
+ * drift by each callback's lateness: under -icount about 10 us a frame,
+ * a different amount for each clock, which walked the AE VSYNC across the
+ * VD frame (see the AE sensor below).
+ */
+static int64_t pentax_vd_grid(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    return now - (now - pentax_vd_t0) % (67 * SCALE_MS);
+}
+
 static uint32_t pentax_pw[7], pentax_obd[2], pentax_pw_pend;
 static bool pentax_b2y_pend;
 static int64_t pentax_due[8];             /* end time: PWCH0-6, [7] = B2Y */
@@ -1137,8 +1151,16 @@ static void pentax_aeawb(void)
  *    drives to +0x140 (0xE00). Its exposure belief per frame (state +0x24
  *    type, +0x2C gain x 8190, +0x30 integration in us, times the type's
  *    1 / 4 / 8 / 40 at 0x40A4B390) matched the inverted registers.
- * Model: the AE VSYNC runs on its own 67 ms clock once the AFE got its
- * first register; at each VD frame end free-running PWCH0/1 get the frame:
+ *  - The metering loop (FUN_40586BF0) takes a frame end (flag 0x10) and
+ *    skips ("SKIP ExcuteWaveDetectExposure") or cancels ("CANCEL", in
+ *    FUN_40585694) the frame when a VSYNC came since its start: the next
+ *    frame's registers would miss their VSYNC. So the VSYNC must not
+ *    follow the frame end closely (F: with the VSYNC 1.2 ms after it,
+ *    every frame cancelled and Space took no still).
+ * Model: the AE VSYNC runs on the VD's 67 ms grid once the AFE got its
+ * first register, at the VD (frame start), 5 ms before the frame end (INF:
+ * the readout; mode 0's 402 lines take 5.4 ms); at each VD frame end
+ * free-running PWCH0/1 get the frame:
  * sample = 64 + light x 4 x exposure x PENTAX_AES_K, light the 12-bit
  * black-free scene RGGB at that cell of a 69 x (image lines / 2) grid,
  * rotated as the firmware reads it (x -> scene row, y -> scene column from
@@ -1170,8 +1192,7 @@ static void pentax_aes_vsync(void *opaque)
         pentax_exiu_pulse(PENTAX_EXIU_INT0);
     }
     pentax_exiu_pulse(PENTAX_EXIU_AE);
-    timer_mod(pentax_aes_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              67 * SCALE_MS);
+    timer_mod(pentax_aes_t, pentax_vd_grid() + 67 * SCALE_MS);
 }
 
 static void pentax_aes_wr(hwaddr pa, uint64_t val)
@@ -1441,8 +1462,8 @@ static void pentax_vd_tick(void *opaque)
         pentax_sensor_update();
     }
     pentax_vd_phase = !pentax_vd_phase;
-    timer_mod(pentax_vd_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              (pentax_vd_phase ? 5 : 62) * SCALE_MS);
+    timer_mod(pentax_vd_t, pentax_vd_grid() +
+              (pentax_vd_phase ? 5 : 67) * SCALE_MS);
 }
 
 /* ---- PPU link (mock): MFS ch4 SPI + HDMAC1 0x2C030000, GIC 0x98 ----------
@@ -2020,10 +2041,7 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
             pentax_vd_tick(NULL);
         } else if (!timer_pending(pentax_vd_t) &&
                    (PENTAX_W20(0x2004002C) & 0x1111)) {
-            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-            timer_mod(pentax_vd_t, now + 67 * SCALE_MS -
-                      (now - pentax_vd_t0) % (67 * SCALE_MS));
+            timer_mod(pentax_vd_t, pentax_vd_grid() + 67 * SCALE_MS);
         }
         pentax_sensor_update();
     }
