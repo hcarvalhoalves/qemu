@@ -47,8 +47,13 @@
  *      at lr 0x4038a8ec -> 0x400018 (the listener returns past the wait).
  *    Also: ReleaseCheck FUN_402bd9b8 (r4 = this) gets its gate bytes
  *    +0xf0 / +0xf1 cleared at 0x402bdb14, so it takes the release path
- *    (f1 | f0 != 1; copied from A's shared state: f0 = metering ready, f1
- *    set in live view, where the path then waits for +0xe8 at 0x402bdc38);
+ *    (f1 | f0 != 1; copied from A's CpuCoreState, FUN_402be248: f0 = state
+ *    bit 0x21, byte 4 bit 7; f1 = bit 0x26, set in live view, where the
+ *    path then waits for +0xe8 at 0x402bdc38). f0 is A's release lock: with
+ *    AF (machine af=1) A clears it once focused in AF-S focus-priority and
+ *    in MF, and keeps it set while it cannot focus (FACT, traced), so f0 is
+ *    cleared only while A has no AF (AfAccessor 0x40185a04 -> +0xdb2 = 2,
+ *    the M100 absent), where A never clears it;
  *    the DspState wait at lr 0x4055c5a0 (flag 0x1000) gets a 1 ms timeout
  *    (r3 = 1); FUN_404e6e10 (MakerNote tag 0x404) returns at once when its
  *    ShootingInformation [this+0x64] is NULL (else a data abort at
@@ -301,9 +306,13 @@ static void hit(unsigned int vcpu, void *ud)
         return;
     }
     if (fn == RGATE) {
-        uint16_t f = 0;
+        uint8_t f = 0;
 
-        wrm(rd(6) + 0xf0, &f, 2);
+        /* +0xf0 only while A has no AF: AfAccessor +0xdb2 = 2 */
+        if ((rdm(rdm(0x40185a04) + 0xdb0) >> 16 & 0xff) == 2) {
+            wrm(rd(6) + 0xf0, &f, 1);
+        }
+        wrm(rd(6) + 0xf1, &f, 1);
         return;
     }
     if (fn == APO) {
