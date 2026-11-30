@@ -1601,8 +1601,9 @@ static uint32_t pentax_ahip_step(int k)
  * (at least 2, its phase alternating per search), at most 256 windows
  * passing and 32 candidates, at most PENTAX_FD_NS steps (the firmware
  * programs 23, about 10 ms of host time per search at 320 x 208; the cost
- * is steps x windows x 100 weaks, all inside the MMIO write). The engine's own tables (+0x2000-0xAA7F, a smaller binarised
- * cascade) are not used. Upgrade: model the engine (ARCHITECTURE.md, AHIP).
+ * is steps x windows x 100 weaks, all inside the MMIO write). The engine's
+ * own tables (+0x2000-0xAA7F, a smaller binarised cascade) are not used.
+ * Upgrade: model the engine (ARCHITECTURE.md, AHIP).
  */
 static const int8_t pentax_fd_terms[11][16][5] = {
     { {1, -1, 0, -1, 0}, {-1, 0, 0, -1, 0}, {2, 0, 0, 0, 0},
