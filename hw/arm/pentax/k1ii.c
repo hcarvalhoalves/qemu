@@ -77,6 +77,7 @@ static const PentaxBody k1ii_body = {
     .dials = k1ii_dials, .ndials = ARRAY_SIZE(k1ii_dials),
     .mcu = k1ii_mcu, .nmcu = ARRAY_SIZE(k1ii_mcu),
     .ppu = k1ii_ppu, .nppu = ARRAY_SIZE(k1ii_ppu),
+    .sric = true,
     /*
      * No timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
      * before any ch2 traffic, no LV EXIU pulse; the JPEG rate passes also

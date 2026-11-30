@@ -71,11 +71,13 @@ static struct {
  * the drives where AfMotor counts each pulse).
  */
 #define PENTAX_EXIU_SSHS 0x11
+#define PENTAX_EXIU_RSHS 0                /* SRIC Rshs, GIC 0xAC */
 static uint32_t pentax_exiu[8] = { 0xFFFFFFFF }, pentax_exiu_raw;
 
 static void pentax_exiu_update(void)
 {
-    static const uint8_t ch[] = { PENTAX_EXIU_SSHS, PENTAX_EXIU_AE,
+    static const uint8_t ch[] = { PENTAX_EXIU_SSHS, PENTAX_EXIU_RSHS,
+                                  PENTAX_EXIU_AE,
                                   PENTAX_EXIU_PPU, PENTAX_EXIU_INT0,
                                   PENTAX_EXIU_AFM };
 
@@ -92,9 +94,10 @@ void pentax_exiu_pulse(int ch)
     pentax_exiu_update();
 }
 
-static void pentax_exiu_input(bool old, bool new)
+/* a wired input on EXIU channel ch changed (or re-armed: old == new) */
+static void pentax_exiu_input(int ch, bool old, bool new)
 {
-    uint32_t b = 1u << PENTAX_EXIU_SSHS;
+    uint32_t b = 1u << ch;
     bool hi = pentax_exiu[0x14 / 4] & b;
 
     if (pentax_exiu[0x18 / 4] & b ? old != new && new == hi : new == hi) {
@@ -121,9 +124,12 @@ static void pentax_exiu_write(void *opaque, hwaddr addr, uint64_t val,
 {
     if (addr == 0x10) {
         pentax_exiu_raw &= ~val;
-        if (!(pentax_exiu[0x18 / 4] >> PENTAX_EXIU_SSHS & 1)) {
-            /* level re-arms */
-            pentax_exiu_input(pentax_mcu.sshs, pentax_mcu.sshs);
+        /* level re-arms */
+        pentax_exiu_input(PENTAX_EXIU_SSHS, pentax_mcu.sshs, pentax_mcu.sshs);
+        if (pentax_body->sric) {
+            bool rshs = PENTAX_GPIO(0xD000202C) & 4;   /* Mrhs echo */
+
+            pentax_exiu_input(PENTAX_EXIU_RSHS, rshs, rshs);
         }
     } else if (addr != 0x08 && addr != 0x0C) {
         pentax_exiu[addr / 4] = val;
@@ -144,7 +150,7 @@ static void pentax_mcu_sshs(bool v)
     bool old = pentax_mcu.sshs;
 
     pentax_mcu.sshs = v;
-    pentax_exiu_input(old, v);
+    pentax_exiu_input(PENTAX_EXIU_SSHS, old, v);
 }
 
 static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
@@ -247,6 +253,90 @@ bool pentax_mcu_selected(void)
     return pentax_d0 && (PENTAX_GPIO(0xD000201C) & 0x40 ||
                          (pentax_body->sric_cs_pullup &&
                           !pentax_sric_cs_seen));
+}
+
+/*
+ * Shake-reduction IC (SRIC, "SAMBA-Z"), K-1 II.
+ * B's SricCommunication (Create at 0x40265518) shares MFS ch2 with the MCU.
+ * Pins (port objects dumped as for the MCU; ext-int id = EXIU ch):
+ *  Scs   0xD000201C bit6 out, active low around each frame
+ *  Mrhs  0xD000202C bit2 out, Rshs 0xD0002010 bit0 in (EXIU ch 0, GIC 0xAC)
+ *  Srdyo 0xD0002000 bit6 in (EXIU ch 0x1f), low = ready for the next byte
+ *  Mtor  0xD000202C bit3 out, Rtom 0xD0002028 bit6 in (EXIU ch 0x12):
+ *        SricHandshakeService FUN_402777d8 raises Mtor, waits for Rtom high,
+ *        drops it, waits for Rtom low (200 ms each): Rtom echoes Mtor.
+ * Boot (SricBootService FUN_402672b8, "SRIC Boot Start", A:\kb597s.bin):
+ * 5-byte commands [cmd][3 args][0xA0], one Scs frame each, answered full
+ * duplex with [' '][cmd][2 data][0] (FUN_402669d8; "BOOT COM ERROR"
+ * otherwise). 0xE3 address, 0xE4 size, then 0xE1 and one Scs frame of
+ * data (FUN_402661d4, 4 bytes per Srdyo wait); 0x66 / 0x67 return the
+ * uploaded data's sum of big-endian 32-bit words, low / high half, LSB
+ * first (FUN_40266cb4 compares with the file header +0xC; the sum matches
+ * all three blocks of 2.51's file, verified offline). 0xE2 (last) starts
+ * the program: from then on B's frames are 16 bytes ([cmd][14][byte sum],
+ * DAT_40a52b24[1]) with Mrhs / Rshs as a request / acknowledge pair
+ * (FUN_40265e40), and the In frame 'Y' with no data is what B's
+ * communication step FUN_403ac4f0 takes as nothing to report.
+ * ponytail: the SRIC boots once per power-on and has nothing to report
+ * (no shake data, no SricInformationService record, no sensor-shift moves);
+ * replies to B's commands (FUN_4036a238) when SR / pixel shift matter.
+ */
+static struct {
+    bool cs, upload, run;   /* frame open, data frame next, program runs */
+    unsigned pos;
+    uint8_t cmd;
+    uint32_t word, sum;
+} pentax_sric;
+
+uint8_t pentax_sric_xfer(uint8_t out)
+{
+    unsigned p = pentax_sric.pos++;
+
+    if (!pentax_body->sric || !pentax_sric.cs) {
+        return 0;
+    }
+    if (pentax_sric.upload) {
+        pentax_sric.word = pentax_sric.word << 8 | out;
+        if (p % 4 == 3) {
+            pentax_sric.sum += pentax_sric.word;
+        }
+        return 0;
+    }
+    if (pentax_sric.run) {
+        return p == 0 || p == 15 ? 'Y' : 0;
+    }
+    switch (p) {
+    case 0:
+        pentax_sric.cmd = out;
+        return ' ';
+    case 1:
+        return pentax_sric.cmd;
+    case 2:
+    case 3:
+        return pentax_sric.cmd == 0x66 ? pentax_sric.sum >> (8 * (p - 2)) :
+               pentax_sric.cmd == 0x67 ? pentax_sric.sum >> (8 * p) : 0;
+    }
+    return 0;
+}
+
+/* Scs (0xD000201C bit6, active low) after a write */
+static void pentax_sric_scs(bool low)
+{
+    if (low == pentax_sric.cs) {
+        return;
+    }
+    pentax_sric.cs = low;
+    if (low) {
+        pentax_sric.pos = 0;
+        pentax_sric.cmd = 0;
+    } else if (pentax_sric.upload) {
+        pentax_sric.upload = false;
+    } else if (pentax_sric.cmd == 0xE1) {
+        pentax_sric.upload = true;
+        pentax_sric.sum = 0;
+    } else if (pentax_sric.cmd == 0xE2) {
+        pentax_sric.run = true;
+    }
 }
 
 /* B's GPIO outputs changed: old/new = 0xD000202C before/after the write. */
@@ -372,6 +462,8 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
         word = (word & ~0x20u) | (pentax_gpkeys & 1 ? 0x20 : 0);  /* SwR */
     } else if (pa == 0xD0002034) {
         word = (word & ~2u) | (pentax_gpkeys & 2);             /* AF start */
+    } else if (pa == 0xD0002010 && pentax_body->sric) {
+        word = (word & ~1u) | (p0b & 4 ? 1 : 0);            /* Rshs */
     } else if (pa == 0xD0002018) {
         word = (word & ~8u) | (p0b & 0x40 ? 8 : 0);         /* Stom */
     } else if (pa == 0xD000203C) {
@@ -388,6 +480,9 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
     } else if (pa == 0xD0002014 && pentax_af) {
         word = (word & ~0x10u) | (pentax_m100_reg[0xFE] & 1 ? 0x10 : 0);
     } else if (pa == 0xD0002028) {
+        if (pentax_body->sric) {
+            word = (word & ~0x40u) | (p0b & 8 ? 0x40 : 0);      /* Rtom */
+        }
         /*
          * SRIC / sensor ready (m_pcPortSric, port id 0x76), else asserts at
          * LiveViewService.cpp:3208 / CaptureBayerService.cpp:2109.
@@ -640,14 +735,19 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
     if ((pa & ~3ULL) == 0xD0002044) {
         pentax_m100_pos = 0;            /* M100 chip select */
     }
-    if ((pa & ~3ULL) == 0xD000201C && (PENTAX_GPIO(0xD000201C) & 0x40)) {
-        pentax_sric_cs_seen = true;
+    if ((pa & ~3ULL) == 0xD000201C) {
+        pentax_sric_cs_seen |= PENTAX_GPIO(0xD000201C) & 0x40;
+        pentax_sric_scs(!(PENTAX_GPIO(0xD000201C) & 0x40));
     }
     if ((pa & ~3ULL) == 0xD000202C) {
         if (~p0b & PENTAX_GPIO(0xD000202C) & 0x80) {
             pentax_ap_start();
         }
         pentax_mcu_gpio(p0b, PENTAX_GPIO(0xD000202C));
+        if (pentax_body->sric) {
+            pentax_exiu_input(PENTAX_EXIU_RSHS, p0b & 4,
+                              PENTAX_GPIO(0xD000202C) & 4);   /* Rshs */
+        }
     }
 }
 

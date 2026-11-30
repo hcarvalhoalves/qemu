@@ -15,11 +15,12 @@
  *    ponytail: replaces a NAND model; whence 0/1/2 = SET/CUR/END (likely),
  *    handles are fake pointers 0xBF000000 + 8n never dereferenced by callers.
  *    Upgrade: Denali data DMA plus a Pentax FTL/FAT image.
- * 2. SRIC result OK. The startup listener 0x406d9824 maps event 0x11003
+ * 2. SRIC result OK. The startup listener (KP 0x404e0088) maps event 0x11003
  *    (SRIC NG) to flag 0x10 and 0x11002 (OK) to 8; FUN_406d9b50 sets
  *    startup-info byte 0 = !(flag & 0x10), and DspOnly is chosen unless it is
- *    non-zero. ponytail: rewrites 0x11003 to 0x11002 at the listener (there is
- *    no SRIC device model). Upgrade: model the SRIC boot protocol on MFS ch2.
+ *    non-zero. KP only: the K-1 II's SRIC is a board model (io.c), and
+ *    boots. ponytail: rewrites 0x11003 to 0x11002 at the listener; upgrade:
+ *    the KP's SRIC pins in that model.
  * 3. First-boot markers. 0xA55A5AA5 at 0x429ae0e0/e4/f8 (B: user data) make
  *    the GUI start in mode 1 instead of LanguageSetMode 159. ponytail: written
  *    on every entry to FUN_40460bf0, at [[this + 0xa0] + 0xc] + 0x20/0x24/
@@ -180,7 +181,7 @@ enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0x406d9824,
+    { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0,
       0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
       0x4057beb8, 0x40262200, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
       0x404e6e10, 0x40001a6c, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,

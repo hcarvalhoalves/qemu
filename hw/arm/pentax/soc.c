@@ -351,15 +351,26 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
             if (u->chr) {
                 qemu_chr_fe_write_all(u->chr, &b, 1);
             }
-            if ((u->r[0] >> 5) == 2 && u->rx_cnt < 64) {
-                /* CSIO: clocks one byte in; ch2 slave = body sub-MCU */
-                u->rx[(u->rx_head + u->rx_cnt++) % 64] =
-                    u == &pentax_uart[2] && pentax_mcu_selected() ?
-                    pentax_mcu_xfer(b) :
+            if ((u->r[0] >> 5) == 2) {
+                /*
+                 * CSIO: clocks one byte in; ch2 slaves = body sub-MCU or
+                 * SRIC. The slave sees every byte; the RX FIFO keeps it
+                 * if there is room and, for the SRIC, SCR.RXE is set (its
+                 * upload is TX only and never reads). ponytail: RXE not
+                 * checked on the other slaves (their drivers unverified).
+                 */
+                bool sric = u == &pentax_uart[2] && !pentax_mcu_selected();
+                uint8_t in =
+                    u == &pentax_uart[2] && !sric ? pentax_mcu_xfer(b) :
+                    sric ? pentax_sric_xfer(b) :
                     u == &pentax_uart[1] ? pentax_dpu_xfer(b) :
                     u == &pentax_uart[3] && pentax_m100_selected() ?
                     pentax_m100_xfer(b) :
                     u == &pentax_uart[0] ? pentax_lens_xfer(b) : 0;
+
+                if (u->rx_cnt < 64 && (!sric || u->r[1] & 2)) {
+                    u->rx[(u->rx_head + u->rx_cnt++) % 64] = in;
+                }
             }
             u->tx_busy = true;
             timer_mod(u->t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
