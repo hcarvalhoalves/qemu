@@ -124,6 +124,8 @@ static const struct {
 static uint32_t pentax_nrf[2];
 static QEMUTimer *pentax_nr_t[2];
 
+static uint32_t pentax_afd_flg;         /* AFINTFLG, contrast AF */
+
 static void pentax_sensor_update(void)
 {
     uint32_t pro = 0;
@@ -135,6 +137,7 @@ static void pentax_sensor_update(void)
     for (i = 0; i < 2; i++) {
         pro |= pentax_obd[i] & PENTAX_W20(0x20040704 + i * 0x100) & 1;
     }
+    pro |= pentax_afd_flg & PENTAX_W20(0x20042010) & 1;
     qemu_set_irq(pentax_irq(0x40), pro != 0);
     qemu_set_irq(pentax_irq(0x41), pentax_vd & PENTAX_W20(0x2004002C) & 0x1111);
     qemu_set_irq(pentax_irq(0x51),
@@ -1439,6 +1442,76 @@ static void pentax_unit_done(void *opaque)
 
 static void pentax_ahip_frame(void);
 
+/*
+ * Contrast AF detect unit (CProAfDetectUnit) 0x20042000, live view's
+ * contrast AF (FACT, K-1 II B: driver FUN_403e4780 / FUN_403e546c, the
+ * LV MMIO log, ContrastAfService FUN_404d6cd0, PRO ISR FUN_4060ef60):
+ *  AFTRG +0 [1:0] = 1 runs it; AFINTENB +0x10 / AFINTFLG +0x14 bit 0
+ *  (written 1 to clear), summary 0x20040018 & 0x50000, GIC 0x40, event
+ *  0x8000000F; frame AFGV / AFGH / AFGVW / AFGHW +0x1C..+0x28 (LV: 4,
+ *  10, 376, 2444); 35 windows at +0x400 + n x 0x80 (V start +0xC, H
+ *  start +0x10, V size +0x14, H size +0x18; LV: a 7 x 5 grid of 286 x
+ *  58). ContrastAfService takes each window's +0x28, +0x34 and +0x1C,
+ *  each >> 2, as its contrast (m_ardwContrastAfData), V contrast
+ *  (...DataV) and Y (...DataY), per frame with the lens pulse count.
+ * ponytail: at each LV frame end the unit measures the IZA LV picture
+ * (the window's share of it): sum |dY| along rows (+0x28), down columns
+ * (+0x34) and of Y (+0x1C), scaled to the frame's pixel count and the
+ * contrast times 1 / (1 + (defocus / AFD_BLUR)^2), defocus = lens -
+ * scene-focus in AF pulses; the picture itself stays sharp. INF: which of
+ * the summary's two bits is AF (0x10000 here), the units of the results
+ * and the filters; AFD_BLUR is the calibration knob.
+ */
+#define AFD_BLUR 40.0                   /* AF pulses that halve contrast */
+
+static void pentax_afd_frame(void)
+{
+    uint32_t s1 = PENTAX_IZA(0x260), w1 = s1 & 0xFFFF, h1 = s1 >> 16;
+    uint32_t fv = (PENTAX_W20(0x2004201C) + PENTAX_W20(0x20042024)) & 0x3FFF;
+    uint32_t fh = (PENTAX_W20(0x20042020) + PENTAX_W20(0x20042028)) & 0x3FFF;
+    g_autofree uint8_t *r = NULL;
+    double d, f, k;
+    int n;
+
+    if (!pentax_af || (PENTAX_W20(0x20042000) & 3) != 1 || !w1 || !h1 ||
+        w1 > 8192 || h1 > 8192 || !fv || !fh) {
+        return;
+    }
+    d = (pentax_af_lens() - pentax_af_focus) / AFD_BLUR;
+    f = 1 / (1 + d * d);
+    k = (double)fv * fh / ((double)w1 * h1);
+    r = g_malloc(w1 * 2);
+    for (n = 0; n < 35; n++) {
+        hwaddr a = 0x20042400 + n * 0x80;
+        uint32_t v0 = PENTAX_W20(a + 0xC) & 0x3FFF;
+        uint32_t h0 = PENTAX_W20(a + 0x10) & 0x3FFF;
+        uint32_t x0 = MIN(h0 * w1 / fh, w1 - 2), y0 = MIN(v0 * h1 / fv, h1 - 2);
+        uint32_t x1 = MIN((h0 + (PENTAX_W20(a + 0x18) & 0x3FFF)) * w1 / fh,
+                          w1 - 1);
+        uint32_t y1 = MIN((v0 + (PENTAX_W20(a + 0x14) & 0x7FF)) * h1 / fv,
+                          h1 - 1);
+        uint64_t ys = 0, ch = 0, cv = 0;
+        uint32_t x, y;
+
+        for (y = y0; y < y1; y++) {
+            PENTAX_RD(PENTAX_IZA(0x264) + (hwaddr)y * PENTAX_IZA(0x250), r, w1);
+            PENTAX_RD(PENTAX_IZA(0x264) + (hwaddr)(y + 1) * PENTAX_IZA(0x250),
+                      r + w1, w1);
+            for (x = x0; x < x1; x++) {
+                ys += r[x];
+                ch += abs(r[x + 1] - r[x]);
+                cv += abs(r[w1 + x] - r[x]);
+            }
+        }
+        stl_le_p(pentax_w20 + (a + 0x1C - 0x20000000), MIN(ys * k, UINT32_MAX));
+        stl_le_p(pentax_w20 + (a + 0x28 - 0x20000000),
+                 MIN(ch * k * f, UINT32_MAX));
+        stl_le_p(pentax_w20 + (a + 0x34 - 0x20000000),
+                 MIN(cv * k * f, UINT32_MAX));
+    }
+    pentax_afd_flg = 1;
+}
+
 static void pentax_vd_tick(void *opaque)
 {
     pentax_b2y_busy = false;
@@ -1450,6 +1523,7 @@ static void pentax_vd_tick(void *opaque)
             pentax_vd |= 0x1111;
         } else {
             pentax_iza_lv_frame();
+            pentax_afd_frame();
             pentax_ahip_frame();
             pentax_yintf |= 0x80;
             if (PENTAX_W20(0x20044F00) & 1) {     /* LV: PWCH6 runs free */
@@ -2020,7 +2094,10 @@ uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val)
     } else if (pa == 0x20040708 || pa == 0x20040808) {
         val = pentax_obd[pa == 0x20040808];
     } else if (pa == 0x20040018) {
-        val = (pentax_obd[0] ? 0x10 : 0) | (pentax_obd[1] ? 0x20 : 0);
+        val = (pentax_obd[0] ? 0x10 : 0) | (pentax_obd[1] ? 0x20 : 0) |
+              (pentax_afd_flg ? 0x10000 : 0);
+    } else if (pa == 0x20042014) {
+        val = pentax_afd_flg;
     } else if (pa == 0x2004001C) {
         for (val = 0, i = 0; i < 7; i++) {
             val |= pentax_pw[i] ? 0x40u << i : 0;
@@ -2054,6 +2131,10 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
     pentax_cis_wr(pa, val);
     pentax_aes_wr(pa, val);
     pentax_ahip_wr(pa, val);
+    if (pa == 0x20042014 || pa == 0x20042010) {
+        pentax_afd_flg &= pa == 0x20042014 ? ~val : ~0u;
+        pentax_sensor_update();
+    }
     for (i = 0; i < 2; i++) {
         if (pa == pentax_nr[i].trg && (val & 1)) {      /* ends in 100 ms */
             if (!pentax_nr_t[i]) {

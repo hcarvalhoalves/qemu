@@ -264,6 +264,13 @@ void pentax_af_motor(void)
     }
 }
 
+/* The lens now, in pulses from infinity (live view's contrast AF) */
+double pentax_af_lens(void)
+{
+    pentax_af_motor();
+    return af_pos;
+}
+
 /*
  * The line sensor's picture. FACT: AfSensorReadout's zone tables (0x400FDE12:
  * 13 segments of 12, 32, 17, 32, 32, 32, 10, 32, 32, 32, 17, 32, 12 blocks of
