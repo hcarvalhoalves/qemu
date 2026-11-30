@@ -121,7 +121,7 @@ static uint64_t pentax_win_read(void *opaque, hwaddr addr, unsigned size)
     uint32_t val = ldn_le_p(w->mem + addr, size);
     int i;
 
-    if (pentax_af_sync(pa)) {
+    if (pentax_af_sync(pa, false)) {
         val = ldn_le_p(w->mem + addr, size);
     }
     if (pentax_soc_rd(pa, &val)) {
@@ -162,7 +162,7 @@ static void pentax_win_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t p0b = pentax_d0 ? PENTAX_GPIO(0xD000202C) : 0;
     uint32_t cs0 = pentax_d0 ? PENTAX_GPIO(0xD0002038) : 0;
 
-    pentax_af_sync(pa);
+    pentax_af_sync(pa, true);
     stn_le_p(w->mem + addr, size, val);
     pentax_af_wr(pa);
     pentax_display_wr(w, addr, pa, val);

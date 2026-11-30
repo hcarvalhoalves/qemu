@@ -188,7 +188,7 @@ uint8_t pentax_m100_xfer(uint8_t out);
 uint8_t pentax_lens_xfer(uint8_t out);
 
 /* af.c: the M100 line-sensor readout, AF motor */
-bool pentax_af_sync(hwaddr pa);
+bool pentax_af_sync(hwaddr pa, bool wr);
 void pentax_af_motor(void);
 void pentax_tmr_pulse(int ch, unsigned n);
 extern uint32_t pentax_af_focus;

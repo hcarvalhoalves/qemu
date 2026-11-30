@@ -66,6 +66,7 @@
 #define AF_PXCLK 0x2C012C20             /* the pixel clock's PWM channel */
 #define AF_PCLK_HZ 27e6                 /* INF: the PWM unit's clock */
 #define AF_LINE_PX 5832                 /* the M100's ADCLK pulses per line */
+#define AF_STALL_NS 10000               /* INF: A's set-up windows, at most */
 #define R(a)     ldl_le_p(pentax_w2c + ((a) - 0x2C000000))
 #define W(a, v)  stl_le_p(pentax_w2c + ((a) - 0x2C000000), (v))
 
@@ -433,8 +434,42 @@ static int af_which(hwaddr pa)
                          (pa >= AF_PXCLK && pa < AF_PXCLK + 0x10)) ? 0 : -1;
 }
 
-/* Catch up before an access to the AF counters or DMA; true if one. */
-bool pentax_af_sync(hwaddr pa)
+/*
+ * Clock the pixels up to now, but (stall) no more than AF_STALL_NS of them
+ * on A's write to UDC1, its access to UDC1's CSR (it changes the CSR by
+ * read-modify-write) or while UDC1 counts with its interrupt off: A's
+ * set-up windows, a few instructions long. Its long waits (the compare,
+ * which the timer clocks; count polls every 10-25 us) are not capped.
+ * The time beyond the cap is a pause of the clock.
+ * F (UDC1 access log): at a readout start A enables the count (CSR 0xC1)
+ * with the clock running, then turns the interrupt off (0x81), stops the
+ * count (0x01) and sets the first compare (0x120); QEMU let up to 51 us
+ * pass in that window (host latency, the other vCPU's slice), the count
+ * passed 0x120 (291-688 seen), no compare matched, no DMA zone
+ * ran and A's 31 ms wait timed out (AF_SENSOR_READ_ERROR, SP Count =
+ * 5832, sometimes AF_DMAC_TRANSFER_ERROR).
+ * ponytail: a fixed cap guesses which gaps are pauses; a deterministic
+ * clock (icount) would make them all go.
+ */
+static void af_catch_up(bool stall)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t n = (now - af_t0) / af_px;
+    int64_t cap = af_udc[0].cnt + (int64_t)(AF_STALL_NS / af_px);
+
+    if (!af_running()) {
+        return;
+    }
+    stall |= (R(af_udc[0].base + 0xC) & 0xC0) == 0x80;
+    af_clock(MIN(stall ? MIN(n, cap) : n, AF_LINE_PX));
+    if (stall && n > cap) {
+        af_t0 = now - (int64_t)(af_udc[0].cnt * af_px);
+        af_arm();
+    }
+}
+
+/* Catch up before an access (wr: a write) to the AF counters or DMA. */
+bool pentax_af_sync(hwaddr pa, bool wr)
 {
     int i = af_which(pa);
 
@@ -443,17 +478,19 @@ bool pentax_af_sync(hwaddr pa)
     }
     if (i) {
         pentax_af_motor();
-    } else if (af_running()) {
-        int64_t n = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - af_t0) / af_px;
-
-        af_clock(MIN(n, AF_LINE_PX));
+    } else {
+        af_catch_up(pa == af_udc[0].base + 0xC ||
+                    (wr && pa >= af_udc[0].base && pa < af_udc[0].base + 0x18));
     }
     return true;
 }
 
 static void af_fire(void *opaque)
 {
-    pentax_af_sync(af_udc[0].base);
+    if (af_running()) {             /* the compare: never capped */
+        af_clock(MIN((qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - af_t0) / af_px,
+                     AF_LINE_PX));
+    }
     af_irq();
 }
 
