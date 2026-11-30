@@ -51,6 +51,8 @@
 #include "hw/sd/sd.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "exec/icount.h"
+#include "qemu/timer.h"
 #include "target/arm/cpu-qom.h"
 #include "pentax.h"
 
@@ -72,6 +74,26 @@ qemu_irq pentax_irq(int gic_id)
 uint32_t pentax_lr(void)
 {
     return current_cpu ? ARM_CPU(current_cpu)->env.regs[14] : 0;
+}
+
+/*
+ * Under -icount QEMU runs the cores in turns on one host thread, each turn
+ * up to half the virtual time to the next timer deadline (rr TCG).
+ * F (-d exec, KP, shift=3): with no timer armed early in boot, core 0
+ * (image B) ran about 1.5 M blocks before core 1 (image A) first ran; A
+ * then faulted at address 0 in its log writer (0x40029FE4, a ring with no
+ * buffer yet) and the KP never booted at shift 0-3 (the K-1 II at 0).
+ * INF: on the SoC both cores run at once.
+ * ponytail: a timer every PENTAX_QUANTUM_NS bounds a turn; 10 us made the
+ * boot about twice as slow, 100 us and 1 ms cost nothing measurable.
+ */
+#define PENTAX_QUANTUM_NS 100000
+static QEMUTimer *pentax_quantum_t;
+
+static void pentax_quantum(void *opaque)
+{
+    timer_mod(pentax_quantum_t,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PENTAX_QUANTUM_NS);
 }
 
 static void pentax_cpu_reset(void *opaque)
@@ -305,6 +327,11 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
                                 &error_fatal);
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         qemu_register_reset(pentax_cpu_reset, CPU(cpuobj));
+    }
+    if (icount_enabled()) {
+        pentax_quantum_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_quantum,
+                                        NULL);
+        pentax_quantum(NULL);
     }
 
     /*
