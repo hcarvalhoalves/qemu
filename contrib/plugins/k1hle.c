@@ -1,6 +1,6 @@
 /*
  * k1hle: high-level stand-ins that let the K-1 II firmware reach its GUI on
- * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, eight jobs:
+ * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, seven jobs:
  *
  * 1. A: drive from a host directory. Image B's CFileSystemService (vtable
  *    0x40DD08AC) is intercepted at function entry and the call returns at
@@ -89,19 +89,6 @@
  *      exposure (FACT), so the lens and the sensor move together; read at
  *      the next run only, the change came about 5 frames after the
  *      compensation and threw the P-mode AE off by up to 3 EV.
- * 8. No movie recording start. LiveViewUiState::OnActionRequest
- *    (FUN_40614148, KP FUN_406cc894; this, action, arg) returns 0 at once
- *    for action 7 (MOVIE START, request 0x1110013), as when the request
- *    is not taken, after clearing this +0x21 as case 7 does (left set,
- *    the KP's key dispatcher FUN_404989fc kept S2 and retried the start
- *    about 200 times a second, and MENU stopped answering). Taken,
- *    MovieService starts the H.264 codec and waits for its embedded CPU
- *    with no timeout (FUN_40413fdc), and every later codec wait is the
- *    same; the codec CPU (encrypted microcode, RB_Fifo queues in its
- *    memory at 0xD0018000, RB_InfoTable records in DDR) is not modelled,
- *    so the GUI hung until a restart. ponytail: Space in movie mode does
- *    nothing; upgrade: a codec CPU model, then drop this job.
- *
  * PENTAX KP 1.31 (model=kp): jobs 1, 2, 3 and 6 at the KP addresses in
  *    fnpcs[1] (CFileSystemService vtable 0x40E0F230, startup listener
  *    0x404E0088, mode select 0x404998EC with language mode 148, markers at
@@ -128,8 +115,12 @@
  *    a 20-byte buffer; with no SRIC the record is zeros, every field is
  *    -48 or less, the 36-character string overwrote the caller's saved
  *    registers and ImageContentsWriteService took a data abort at
- *    0x406accb8. ponytail: the tag's date is left empty; upgrade: an SRIC
- *    model that fills the record. Not needed on the KP (verified by runs
+ *    0x406accb8. The K-1 II's FUN_4050f76c is the same and is hooked too:
+ *    its movie MakerNote (H264MakernoteEntryDataSetter, tag 0x241 via
+ *    FUN_40626d30, a 20-byte buffer at the same place) overflowed in
+ *    H264ContentsWriteService, which took a data abort at 0x4022dc48 on
+ *    the next tag (0x8C) with the overwritten this. ponytail: the tag's
+ *    date is left empty; upgrade: an SRIC model that fills the record. Not needed on the KP (verified by runs
  *    without them): the release gate (it releases), the ShootingInformation
  *    guard (no abort), the port 0x7e clear (no drive events) and A's tick
  *    hook: A's sequence bit 6 (byte +0xE7 tested at 0x400219dc, the
@@ -169,7 +160,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
        MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, ATICK, APO, SRDT, BID,
        CAPT,
-       LVAE, LVS1, LVS2, MOVS, NFN };
+       LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
  * hooked on that firmware (see the KP paragraph above for why).
@@ -178,13 +169,13 @@ static const uint64_t fnpcs[2][NFN] = {
     { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0x406d9824,
       0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
       0x4057beb8, 0x40262200, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
-      0x404e6e10, 0x40001a6c, 0x404b41b0, [CAPT] = 0x40389180,
-      [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44, 0x40614148 },
+      0x404e6e10, 0x40001a6c, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
+      [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
       0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [WAIT] = 0x40741154,
       [APO] = 0x404a8290, [SRDT] = 0x405ee970, [BID] = 0x408f66dc,
       [CAPT] = 0x40932ca8,
-      [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4, 0x406cc894 },
+      [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
 };
 /*
  * Per-firmware constants: ReleaseService drive-event listener (this, event,
@@ -315,21 +306,6 @@ static void hit(unsigned int vcpu, void *ud)
         wrm(rd(6) + 0xf0, &f, 2);
         return;
     }
-    if (fn == MOVS) {
-        static bool said;
-        uint8_t z = 0;
-
-        if (r1 == 7) {
-            wrm(rd(0) + 0x21, &z, 1);   /* as case 7 does: no S2 retry */
-            if (!said) {
-                said = true;
-                qemu_plugin_outs("k1hle: movie recording refused (no H.264 "
-                                 "codec CPU)\n");
-            }
-            ret(0);
-        }
-        return;
-    }
     if (fn == APO) {
         static bool said;
 
@@ -393,7 +369,7 @@ static void hit(unsigned int vcpu, void *ud)
         return;
     }
     if (fn == SRDT) {
-        ret(0);                 /* KP: SRIC date not formatted (see top) */
+        ret(0);                 /* SRIC date not formatted (see top) */
         return;
     }
     if (fn == SHINF) {
