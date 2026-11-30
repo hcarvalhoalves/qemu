@@ -27,6 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
+ *        [,jack=0|1|2|3]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
  *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
  *   image B entry, in Secure SVC, MMU off). mmio-log records every write
@@ -565,6 +566,12 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "(K-1 II: AF-S and AF-C focus on scene-focus, the AF beep plays, "
         "focus-priority release waits for focus); "
         "0 (default) = no AF sensor and an A lens, MF only");
+    object_class_property_add_uint8_ptr(oc, "jack", &pentax_mcu_sw[4],
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "jack",
+        "KP only: the plug in the cable switch / microphone jack, sent as "
+        "sub-MCU CpuSwitch byte 4: 0 (default) = none, 1 = a plug, "
+        "2 = cable switch, 3 = microphone (status screen icon)");
     object_class_property_add_uint32_ptr(oc, "scene-focus", &pentax_af_focus,
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "scene-focus",

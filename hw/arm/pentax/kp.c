@@ -74,8 +74,12 @@ static const PentaxDial kp_dials[] = {
 
 /*
  * CpuInformation lengths (KP tables 0x40aa83fc / 0x40aa80a8, items
- * 0x40aa8478): 0x41 is 5 bytes (byte 4 item 16, mask 0xFF; meaning
- * unknown, 0), 0x4E 10, new 0x53 (2) and 0x75 (0). Bytes 0-1 have the
+ * 0x40aa8478): 0x41 is 5 bytes, 0x4E 10, new 0x53 (2) and 0x75 (0).
+ * Byte 4 (item 16) is the cable switch / microphone jack (machine option
+ * jack): A FUN_400d376c turns 1/2/3 into SwitchInfo byte 16 = ~1/~5/~3,
+ * B's switch ids 0x1b (plug in), 0x3e (cable switch) and 0x3d (microphone)
+ * (bits 0/2/1, active low). With 2 or 3 the status screen shows a cable
+ * switch or microphone icon; 1 shows nothing. Bytes 0-1 have the
  * K-1 II items, so the same {FF, FE} reply. With K-1 II lengths the KP
  * dropped the frames: "cpu startup step 1 error!!!" and
  * TriggerShutDown(3) (door open).
