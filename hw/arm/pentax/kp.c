@@ -168,6 +168,12 @@ static const PentaxBody kp_body = {
     .raw_w = 6112, .raw_h = 4060,
     .fd_stages = 0x40DD6C44,
     /*
+     * KP A converts the same channel with fixed-point arithmetic
+     * (FUN_400422F0, its ThermistorAdService); 423 = 25 C (585 gave 41 C
+     * in the MakerNote, as the conversion predicts).
+     */
+    .thermistor = 423,
+    /*
      * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
      * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2
      * (FUN_40607b94), frames reg 3 (1 at the one traced long step; a high

@@ -100,6 +100,14 @@ static const PentaxBody k1ii_body = {
     .ae_afe_spi = true,
     .raw_w = 7392, .raw_h = 4950,
     .fd_stages = 0x40D56740,
+    /*
+     * A's ThermistorAdService (FUN_400229CC: 8 conversions of ADC unit 0
+     * ch 3) turns it into 8 x kelvin (FUN_40022C8C: B 4034, R/R0 = 0.75 x
+     * ad / (1024 - ad)); 585 = 25 C (the MakerNote's CameraTemperature
+     * reads 25). Read as 0 it was 400 C (its value for ad < 1), and the
+     * AF's temperature correction (FUN_40079D60) took that for real.
+     */
+    .thermistor = 585,
 };
 
 static void k1ii_init(MachineState *machine)

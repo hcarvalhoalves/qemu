@@ -125,6 +125,7 @@ typedef struct PentaxBody {
     double aewd_k;                      /* its scale, a calibration knob */
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
     uint32_t fd_stages;     /* AHFD frontal classifier's stage list (ROM) */
+    uint16_t thermistor;    /* ADC unit 0 ch 3 (0x2C01001C): 25 C */
     PentaxCis cis;
 } PentaxBody;
 

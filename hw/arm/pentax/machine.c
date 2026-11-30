@@ -139,6 +139,9 @@ static uint64_t pentax_win_read(void *opaque, hwaddr addr, unsigned size)
     val = pentax_sensor_rd(pa, val);
     val = pentax_io_rd(w, pa, size, val);
     val = pentax_nand_rd(pa, val);
+    if (pa == 0x2C01001C) {
+        val = pentax_body->thermistor;
+    }
     for (i = 0; i < ARRAY_SIZE(pentax_ovr); i++) {
         if (pentax_ovr[i].addr == pa) {
             val = (val & pentax_ovr[i].keep) | pentax_ovr[i].set;
