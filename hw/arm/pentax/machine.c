@@ -227,6 +227,35 @@ static MemoryRegion *pentax_ram(const char *name, hwaddr base, uint64_t size)
     return mr;
 }
 
+static SDBus *pentax_sd_bus, *pentax_sd_park[2];
+static int pentax_sd_slot;
+
+static void pentax_sd_move(SDBus *from, SDBus *to)
+{
+    BusChild *kid = QTAILQ_FIRST(&from->qbus.children);
+
+    if (kid) {
+        qdev_set_parent_bus(kid->child, &to->qbus, &error_abort);
+    }
+}
+
+/*
+ * SdBusSwitch: put the slot's card on the host, park the other one. The
+ * switch only moves the bus lines: the host keeps its power, clock and
+ * card-present state, and raises no insert/remove interrupt (B reads card
+ * detect from the sub-MCU; with sdbus_reparent_card's eject and insert
+ * slot 1 failed to mount: "no card or mount error"). ponytail: the host's
+ * card-present bit is the one slot 1 had at reset.
+ */
+void pentax_sd_switch(int slot)
+{
+    if (slot != pentax_sd_slot) {
+        pentax_sd_move(pentax_sd_bus, pentax_sd_park[pentax_sd_slot]);
+        pentax_sd_move(pentax_sd_park[slot], pentax_sd_bus);
+        pentax_sd_slot = slot;
+    }
+}
+
 void pentax_init(MachineState *machine, const PentaxBody *body)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -354,14 +383,30 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
     }
     pentax_gic = dev;
     sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, pentax_irq(0x60));
-    di = drive_get(IF_SD, 0, 0);
-    if (di) {
+    /*
+     * Slot n is -drive if=sd,index=n. Both slots share the one host behind
+     * SdBusSwitch (B FUN_40291748): GPIO 0xD0002028 bit 1 picks the slot
+     * (0 = SD1, 1 = SD2), bit 0 is its enable (active low; ignored). The
+     * card of the other slot waits on a bus of its own (pentax_sd_switch).
+     */
+    pentax_sd_bus = SD_BUS(qdev_get_child_bus(sdhci, "sd-bus"));
+    for (n = 0; n < 2; n++) {
+        pentax_sd_park[n] = SD_BUS(qbus_new(TYPE_SD_BUS, sdhci,
+                                            n ? "sd-slot2" : "sd-slot1"));
+        di = drive_get(IF_SD, 0, n);
+        if (!di) {
+            continue;
+        }
+        if (n && !body->sd2) {
+            error_report("pentax: this body has one card slot");
+            exit(1);
+        }
         dev = qdev_new(TYPE_SD_CARD);
         qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(di),
                                 &error_fatal);
-        qdev_realize_and_unref(dev, qdev_get_child_bus(sdhci, "sd-bus"),
-                               &error_fatal);
-        pentax_mcu_sw[1] &= ~0x30;  /* SD1 present, not write-protected */
+        qdev_realize_and_unref(dev, n ? &pentax_sd_park[1]->qbus
+                               : &pentax_sd_bus->qbus, &error_fatal);
+        pentax_mcu_sw[1] &= ~(0x30 << 2 * n);   /* present, not locked */
     }
     sysbus_create_simple("l2x0", PENTAX_PERIPHBASE + 0x2000, NULL);
 

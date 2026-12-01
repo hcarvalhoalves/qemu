@@ -132,6 +132,7 @@ typedef struct PentaxBody {
     uint32_t fd_stages[2];  /* AHFD stage lists (ROM): frontal, yaw 45 */
     uint16_t thermistor;    /* ADC unit 0 ch 3 (0x2C01001C): 25 C */
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
+    bool sd2;               /* second card slot behind SdBusSwitch */
     PentaxCis cis;
 } PentaxBody;
 
@@ -186,6 +187,7 @@ extern uint8_t pentax_mcu_sw[5];
 uint32_t pentax_io_rd(PentaxWin *w, hwaddr pa, unsigned size, uint32_t val);
 void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0);
 void pentax_io_init(void);
+void pentax_sd_switch(int slot);
 bool pentax_mcu_selected(void);
 uint8_t pentax_mcu_xfer(uint8_t out);
 uint8_t pentax_sric_xfer(uint8_t out);

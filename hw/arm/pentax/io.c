@@ -210,9 +210,8 @@ static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
  *       write-protect (ids 11/13, sent as-is): 1 = locked (verified: with
  *       bit 5 set the status screen showed the card with a key and 0
  *       shots). pentax_init clears bits 4 and 5 when -drive if=sd gives a
- *       card (QEMU refuses read-only SD drives). Slot 1 only; SD2 stays
- *       empty. ponytail: one SDHCI, SdBusSwitch not modelled; a second
- *       host or a bus-switch model when slot 2 matters.
+ *       card (QEMU refuses read-only SD drives), bits 6 and 7 for index=1
+ *       (SD2, K-1 II; see pentax_sd_switch).
  *       byte1 bits 0/2/3 = A's power ids 0x3ec/0x3ea/0x3eb (A FUN_400976b4
  *       reads them from the 0x416022C0 echo). A FUN_4008ed70 selects power
  *       source 4 when 0x3ec == 0 and 2/3 (battery, needs the battery ADC;
@@ -876,6 +875,9 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
     }
     if ((pa & ~3ULL) == 0xD0002044) {
         pentax_m100_pos = 0;            /* M100 chip select */
+    }
+    if ((pa & ~3ULL) == 0xD0002028 && pentax_body->sd2) {
+        pentax_sd_switch(PENTAX_GPIO(0xD0002028) >> 1 & 1);
     }
     if ((pa & ~3ULL) == 0xD000201C) {
         pentax_sric_cs_seen |= PENTAX_GPIO(0xD000201C) & 0x40;
