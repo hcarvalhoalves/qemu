@@ -14,10 +14,16 @@
  * 0x2C011000 timer block, 10 channels at +n*0x10 (ctrl +0, count +4,
  * reload +8).
  * A FUN_4001c1f8 (delay) loads a channel then polls ctrl bit2 (0x400F68CC),
- * likely underflow flag: ctrl reads always have bit2 set, so delays end at
- * once. A FUN_4001e070/FUN_4001e08c read ch6 (+0x64) as a free-running
- * timebase with timeout = ms * 27000 (constant 0x6978 verified) => 27 MHz
- * (likely). ponytail: every channel counts down on the virtual clock;
+ * the underflow flag UF. UF sets once a started channel (CNTE + TRG) has
+ * counted (reload + 1) ticks and stays set until written 0 (pentax_tmr_uf).
+ * It used to read always set: every such wait ended at once, e.g. KP A's
+ * IPCU send waits up to 100 ms (0x400AF08C, timer 0x4003CAE8) for B's ack
+ * of the last message, then overwrote it unread, so B missed one of A's two
+ * key reports per scan and with them e-dial detents (B takes a detent only
+ * when two reports in a row carry it).
+ * A FUN_4001e070/FUN_4001e08c read ch6 (+0x64) as a free-running timebase
+ * with timeout = ms * 27000 (constant 0x6978 verified) => 27 MHz (likely).
+ * ponytail: every channel counts down on the virtual clock;
  * reload ignored for the count; interrupts only on the channels the body
  * lists (below).
  * PENTAX_TMR_HZ is the calibration knob.
@@ -42,8 +48,8 @@ static uint32_t pentax_tmr_count(void)
 
 /*
  * Reload-timer underflow interrupts, GIC 0x80 + channel, only on the
- * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2,
- * always read set) and INTE, then writes UF = 0, which drops the line
+ * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2)
+ * and INTE, then writes UF = 0, which drops the line
  * here. ponytail: prescaler ignored ((reload + 1) ticks of PENTAX_TMR_HZ).
  * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2, the AF
  * motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
@@ -55,6 +61,28 @@ static uint32_t pentax_tmr_count(void)
 static QEMUTimer *pentax_tmr_t[10];
 static uint8_t *pentax_tmr_mem;           /* io-2c window at 0x2C011000 */
 static uint32_t pentax_tmr_ev[10];        /* event-count mode counts */
+static int64_t pentax_tmr_due[10];        /* next underflow (ns), 0 = none */
+static bool pentax_tmr_uf[10];            /* UF latch */
+
+static int64_t pentax_tmr_period(uint8_t *mem, int ch)
+{
+    return muldiv64((uint32_t)ldl_le_p(mem + ch * 16 + 8) + 1ULL,
+                    NANOSECONDS_PER_SECOND, PENTAX_TMR_HZ);
+}
+
+/* UF of channel ch now; ctrl = its ctrl register. */
+static bool pentax_tmr_uf_now(uint8_t *mem, int ch, uint32_t ctrl)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), p;
+
+    if (pentax_tmr_due[ch] && now >= pentax_tmr_due[ch]) {
+        pentax_tmr_uf[ch] = true;
+        p = pentax_tmr_period(mem, ch);
+        pentax_tmr_due[ch] = ctrl & 0x10 ?      /* RELD: the next one */
+            now + p - (now - pentax_tmr_due[ch]) % p : 0;
+    }
+    return pentax_tmr_uf[ch];
+}
 
 static bool pentax_tmr_evmode(int ch)
 {
@@ -95,6 +123,7 @@ static void pentax_tmr_fire(void *opaque)
     int ch = (intptr_t)opaque;
     uint32_t c = ldl_le_p(pentax_tmr_mem + ch * 16);
 
+    pentax_tmr_uf[ch] = true;
     if (c & 8) {
         qemu_set_irq(pentax_irq(0x80 + ch), 1);
     }
@@ -640,13 +669,17 @@ static void pentax_aud_wr(hwaddr pa, uint64_t val)
 bool pentax_soc_rd(hwaddr pa, uint32_t *val)
 {
     if (pa >= 0x2C011000 && pa < 0x2C0110A0) {
+        int ch = (pa >> 4) & 0xF;
+
         if ((pa & 0xf) == 0) {
-            *val |= 0x4;
+            /* event-count channels keep UF read set (af.c's motor) */
+            bool uf = pentax_tmr_evmode(ch) ||
+                      pentax_tmr_uf_now(pentax_tmr_mem, ch, *val);
+
+            *val = (*val & ~4u) | (uf ? 4 : 0);
             return true;
         }
         if ((pa & 0xf) == 4) {
-            int ch = (pa >> 4) & 0xF;
-
             if (pentax_tmr_evmode(ch)) {
                 pentax_af_motor();
             }
@@ -660,6 +693,21 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
 
 void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
 {
+    if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF)) {
+        int ch = (pa >> 4) & 0xF;
+
+        pentax_tmr_mem = w->mem + addr - (pa - 0x2C011000);
+        if (!(val & 4)) {
+            pentax_tmr_uf[ch] = false;          /* UF is cleared by 0 */
+        }
+        if (!(val & 2)) {
+            pentax_tmr_due[ch] = 0;             /* CNTE off */
+        } else if (val & 1) {                   /* TRG: (re)start */
+            stl_le_p(pentax_tmr_mem + ch * 16, val & ~1u);  /* reads 0 */
+            pentax_tmr_due[ch] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                 pentax_tmr_period(pentax_tmr_mem, ch);
+        }
+    }
     if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF) &&
         ((pentax_body->tmr_irqs | (pentax_af ? 0x26 : 0)) >> ((pa >> 4) & 0xF) &
          1)) {
