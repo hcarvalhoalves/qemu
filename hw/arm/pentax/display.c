@@ -111,14 +111,12 @@ static void pentax_xch_run(hwaddr r)
 
 /*
  * Nearest-neighbour resample of one image plane of `bpp`-byte elements
- * (1 = Y, 2 = CbCr pair) from sw x sh (pitch sp) to dw x dh (pitch dp);
- * rot 1 also turns it 90 degrees counter-clockwise, rot -1 clockwise.
+ * (1 = Y, 2 = CbCr pair) from sw x sh (pitch sp) to dw x dh (pitch dp).
  * Shared by the IZA model. ponytail: no filtering, so big downscales
  * alias; upgrade to a box filter if the picture looks too rough.
  */
 static void pentax_resample(hwaddr src, uint32_t sp, int sw, int sh,
-                            hwaddr dst, uint32_t dp, int dw, int dh,
-                            int bpp, int rot)
+                            hwaddr dst, uint32_t dp, int dw, int dh, int bpp)
 {
     g_autofree uint8_t *in = NULL, *out = NULL;
     int x, y;
@@ -132,14 +130,55 @@ static void pentax_resample(hwaddr src, uint32_t sp, int sw, int sh,
     PENTAX_RD(src, in, (size_t)sp * sh);
     for (y = 0; y < dh; y++) {
         for (x = 0; x < dw; x++) {
-            int u = (int)((int64_t)x * (rot ? sh : sw) / dw);
-            int v = (int)((int64_t)y * (rot ? sw : sh) / dh);
-            int sx = rot == 0 ? u : rot > 0 ? sw - 1 - v : v;
-            int sy = rot == 0 ? v : rot > 0 ? u : sh - 1 - u;
+            int sx = (int)((int64_t)x * sw / dw);
+            int sy = (int)((int64_t)y * sh / dh);
 
             memcpy(out + x * bpp, in + (size_t)sy * sp + sx * bpp, bpp);
         }
         PENTAX_WR(dst + (hwaddr)y * dp, out, dw * bpp);
+    }
+}
+
+/*
+ * The IZA AFFINE unit on one plane, nearest neighbour: output pixel (x, y)
+ * of dw x dh takes source pixel sx = m0 + m2 x + m4 y, sy = m1 + m3 x +
+ * m5 y (16.16; m2-m5 are signed 24-bit: KP playback of an Orientation 3
+ * JPEG programs 719, 479, 0xFF0000, 0, 0, 0xFF0000, a 180 degree turn)
+ * of sw x sh. A CbCr plane (bpp 2) is pairs at half width and
+ * 1 / c0 (source) or 1 / c1 (output) of the lines (2 for 4:2:0). So any
+ * angle, flip or scale the firmware programs is followed.
+ * ponytail: an output pixel whose source is outside the image is black
+ * (INF: the hardware's out-of-range fill is not known).
+ */
+static void pentax_affine(hwaddr src, uint32_t sp, int sw, int sh,
+                          hwaddr dst, uint32_t dp, int dw, int dh, int bpp,
+                          int c0, int c1, const int32_t *m)
+{
+    int cw = bpp == 2 ? 2 : 1, x, y;
+    g_autofree uint8_t *in = NULL, *out = NULL;
+
+    sh /= c0;
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        sp < (uint32_t)sw / cw * bpp || (uint64_t)sp * sh > 256 * MiB) {
+        return;
+    }
+    in = g_malloc((size_t)sp * sh);
+    out = g_malloc((size_t)dw * bpp);
+    PENTAX_RD(src, in, (size_t)sp * sh);
+    for (y = 0; y < dh / c1; y++) {
+        for (x = 0; x < dw / cw; x++) {
+            int64_t ox = x * cw, oy = y * c1;
+            int sx = (m[0] + m[2] * ox + m[4] * oy) >> 16;
+            int sy = ((m[1] + m[3] * ox + m[5] * oy) >> 16) / c0;
+
+            if (sx < 0 || sx >= sw || sy < 0 || sy >= sh) {
+                memset(out + x * bpp, bpp == 2 ? 0x80 : 0, bpp);
+            } else {
+                memcpy(out + x * bpp, in + (size_t)sy * sp + sx / cw * bpp,
+                       bpp);
+            }
+        }
+        PENTAX_WR(dst + (hwaddr)y * dp, out, dw / cw * bpp);
     }
 }
 
@@ -322,7 +361,7 @@ static const GraphicHwOps pentax_lcd_gfx_ops = {
  * (Y plane + interleaved CbCr plane, as the JPEG codec writes them; the
  * +0x2C "Cr" address is unused). A unit slot at +0x800 + 0x20 * k has its
  * command list address at +0xC while loaded. Playback (mmio log) runs:
- *   rotate  slots 5 + 12, port 0 -> port 1, 4:2:2 W x H -> H x W; slot 5
+ *   affine  slots 5 + 12, port 0 -> port 1, 4:2:2 W x H -> H x W; slot 5
  *           (AFFINE) list word 20 points to a 16.16 matrix: sx = m0 + m2 x
  *           + m4 y, sy = m1 + m3 x + m5 y (Rotate 270 CW file: 719, 0, 0,
  *           1, -1, 0; Rotate 90 CW: 0, 479, 0, -1, 1, 0);
@@ -343,8 +382,9 @@ static const GraphicHwOps pentax_lcd_gfx_ops = {
  *           720x480 preview (a thin band at its right and bottom; the real
  *           input window is in a register not decoded).
  * ponytail: those three jobs are recognised by which slot lists are
- * loaded and done on the host (pentax_resample): rotation is +-90 degrees
- * from the sign of m4 (no 180, flips or free angles), the fill is black
+ * loaded and done on the host (pentax_affine, pentax_resample): the
+ * AFFINE pass follows the whole matrix (any angle, flip or scale; only
+ * +-90 degrees was seen), the fill is black
  * (Y 0, CbCr 0x80 for H/2 rows), CbCr sources are 4:2:2, and the start
  * still completes at once, raising the enabled unit ends 0x1F7F but not
  * bits 16-20 (bit 16 is ring-buffer full: LV printed _RING_BUFFER_FULL).
@@ -388,9 +428,8 @@ static bool pentax_iza_from_yw0(void)
 
 static void pentax_iza_run(void)
 {
-    uint32_t s0 = PENTAX_IZA(0x220), s1 = PENTAX_IZA(0x260), t[21], m[5];
+    uint32_t s0 = PENTAX_IZA(0x220), s1 = PENTAX_IZA(0x260), t[21];
     int w0 = s0 & 0xFFFF, h0 = s0 >> 16, w1 = s1 & 0xFFFF, h1 = s1 >> 16, y;
-    int rot;
 
     if (PENTAX_IZA(0x80C + 0x20 * 19)) {                      /* fill */
         g_autofree uint8_t *line = g_malloc(w0 + 1);
@@ -401,16 +440,27 @@ static void pentax_iza_run(void)
                            : PENTAX_IZA(0x228) + (y - h0) * PENTAX_IZA(0x214),
                     line, w0);
         }
-    } else if (PENTAX_IZA(0x80C + 0x20 * 5)) {                /* rotate */
+    } else if (PENTAX_IZA(0x80C + 0x20 * 5)) {                /* affine */
         /* AFFINE command list word 20 -> matrix: sx = m0 + m2 x + m4 y ... */
+        int f = PENTAX_IZA(0x200) >> 8 & 0xF, f1 = PENTAX_IZA(0x240) >> 8 & 0xF;
+        int32_t m[6];
+        int i;
+
         PENTAX_RD(PENTAX_IZA(0x80C + 0x20 * 5), t, sizeof(t));
+        if (!t[20]) {
+            return;
+        }
         PENTAX_RD(le32_to_cpu(t[20]), m, sizeof(m));
-        rot = le32_to_cpu(m[4]) & 0x800000 ? 1 : -1;        /* m4 = -1: CCW */
-        pentax_resample(PENTAX_IZA(0x224), PENTAX_IZA(0x210), w0, h0,
-                        PENTAX_IZA(0x264), PENTAX_IZA(0x250), w1, h1, 1, rot);
-        pentax_resample(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0 / 2, h0,
-                        PENTAX_IZA(0x268), PENTAX_IZA(0x254), w1 / 2, h1, 2,
-                        rot);
+        for (i = 0; i < 6; i++) {           /* m2-m5: 24-bit, see above */
+            m[i] = i < 2 ? (int32_t)le32_to_cpu(m[i])
+                         : sextract32(le32_to_cpu(m[i]), 0, 24);
+        }
+        pentax_affine(PENTAX_IZA(0x224), PENTAX_IZA(0x210), w0, h0,
+                      PENTAX_IZA(0x264), PENTAX_IZA(0x250), w1, h1, 1, 1, 1,
+                      m);
+        pentax_affine(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0, h0,
+                      PENTAX_IZA(0x268), PENTAX_IZA(0x254), w1, h1, 2,
+                      f == 2 || f == 5 ? 2 : 1, f1 == 2 || f1 == 5 ? 2 : 1, m);
     } else if (PENTAX_IZA(0x80C + 0x20 * 7)) {                /* resize */
         /* scaler command list: 0x110A0020, x1 << 16 | x0, y1 << 16 | y0 */
         PENTAX_RD(PENTAX_IZA(0x80C + 0x20 * 29), t, sizeof(t));
@@ -425,14 +475,14 @@ static void pentax_iza_run(void)
         if (f != 4) {                           /* Y, or both */
             pentax_resample(PENTAX_IZA(0x224), PENTAX_IZA(0x210), w0, h0,
                             PENTAX_IZA(0x264) + y0 * PENTAX_IZA(0x250) + x0,
-                            PENTAX_IZA(0x250), w1, h1, 1, 0);
+                            PENTAX_IZA(0x250), w1, h1, 1);
         }
         if (f != 6) {   /* CbCr; only a CbCr-only port counts pairs */
             pentax_resample(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0 / 2,
                             h0 / c0, PENTAX_IZA(0x268) + y0 / c1 *
                             PENTAX_IZA(0x254) + (f == 4 ? x0 * 2 : x0 & ~1),
                             PENTAX_IZA(0x254), f == 4 ? w1 : w1 / 2, h1 / c1,
-                            2, 0);
+                            2);
         }
     } else if (PENTAX_IZA(0xA0C) &&
                (PENTAX_IZA(0x240) >> 8 & 0xF) == 1) {   /* Csc0 -> RGB */
