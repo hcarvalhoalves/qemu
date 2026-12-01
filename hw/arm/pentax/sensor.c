@@ -1463,7 +1463,7 @@ static void pentax_unit_done(void *opaque)
     pentax_sensor_update();
 }
 
-static void pentax_ahip_frame(void);
+static void pentax_ahip_frame(void *opaque);
 
 /*
  * Contrast AF detect unit (CProAfDetectUnit) 0x20042000, live view's
@@ -1547,7 +1547,7 @@ static void pentax_vd_tick(void *opaque)
         } else {
             pentax_iza_lv_frame();
             pentax_afd_frame();
-            pentax_ahip_frame();
+            pentax_ahip_frame(NULL);
             pentax_yintf |= 0x80;
             if (PENTAX_W20(0x20044F00) & 1) {     /* LV: PWCH6 runs free */
                 pentax_aeawb();
@@ -1710,14 +1710,21 @@ void pentax_ppu_txrx(void)
  *          centre y, in the captured frame's pixels.
  * The library takes a face of side 1 + step x 21 / 1024 (its window
  * [ctx+0x10C] = 22) and drops one that leaves the frame.
- * ponytail: the capture ends at the next frame end and copies the Y of
- * the last LV picture (the Vram, so zoomed when LV is; the camera takes
- * the B2Y frame), box-filtered; the other engines end 2 ms after
- * their start.
+ * ponytail: the capture ends at the next frame end, or 33 ms after its
+ * start if that comes first, and copies the Y of the last LV picture (the
+ * Vram, so zoomed when LV is; the camera takes the B2Y frame),
+ * box-filtered; the other engines end 2 ms after their start.
+ * The 33 ms bound: stopping FD (FUN_40449c60) sets its stop flag and
+ * waits 40 ms for an interrupt that finds the capture and search idle,
+ * which a camera's LV frame (33 ms or less, INF) always gives; the
+ * board's frame is 67 ms, so the wait often timed out and
+ * the FD task woke with [FDS] FD ERROR! (-6). An early end takes the
+ * same picture again (one more search per frame, about 10 ms of host
+ * time). Upgrade: frames at the readout mode's own rate.
  */
 static uint32_t pentax_ahip_st, pentax_ahip_go, pentax_ahip_nfd;
 static bool pentax_ahip_cap;
-static QEMUTimer *pentax_ahip_t;
+static QEMUTimer *pentax_ahip_t, *pentax_ahip_ct;
 static uint8_t *pentax_ahip_y;          /* the last captured Y */
 static uint32_t pentax_ahip_yw, pentax_ahip_yh;
 float pentax_faces[PENTAX_MAX_FACES][4];
@@ -2010,7 +2017,7 @@ static void pentax_ahip_done(void *opaque)
  * ponytail: the 160 x 104 planes after the Y and at [+0x450] / [+0x454]
  * are not written (the library never read them in our traces).
  */
-static void pentax_ahip_frame(void)
+static void pentax_ahip_frame(void *opaque)
 {
     uint32_t s = PENTAX_W20(0x24140210), w = s & 0xFFFF, h = s >> 16;
     uint32_t s1 = PENTAX_IZA(0x260), w1 = s1 & 0xFFFF, h1 = s1 >> 16;
@@ -2068,6 +2075,7 @@ static void pentax_ahip_frame(void)
     }
     PENTAX_WR(PENTAX_W20(0x24140448), hist, 3 * 256 * 4);
     pentax_ahip_cap = false;
+    timer_del(pentax_ahip_ct);
     pentax_ahip_st |= 0x100000;
     pentax_ahip_update();
 }
@@ -2082,8 +2090,14 @@ static void pentax_ahip_wr(hwaddr pa, uint64_t val)
     };
     int i;
 
-    if (pa == 0x24140200 && (val & 1)) {
+    if (pa == 0x24140200 && (val & 1) && !pentax_ahip_cap) {
+        if (!pentax_ahip_ct) {
+            pentax_ahip_ct = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                          pentax_ahip_frame, NULL);
+        }
         pentax_ahip_cap = true;
+        timer_mod(pentax_ahip_ct,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33 * SCALE_MS);
     }
     for (i = 0; i < ARRAY_SIZE(eng); i++) {
         if (pa == eng[i].ctl && (val & 1)) {
