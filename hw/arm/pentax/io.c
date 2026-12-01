@@ -484,7 +484,7 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  *  - The line-sensor readout and the body AF motor are in af.c.
  * ponytail: the M100 is a register file (reads return 0).
  */
-uint8_t pentax_af;
+uint8_t pentax_af = 1;
 static uint8_t pentax_m100_reg[256], pentax_m100_cmd;
 static unsigned pentax_m100_pos, pentax_lens_pos;
 static const uint8_t pentax_lens_rom[16] = {
@@ -876,6 +876,19 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
                 QKeyCode_str(q), down ? "down" : "up");
         fflush(pentax_keys_log);
+    }
+    /*
+     * Page Up / Page Down move the subject (scene-focus) 50 AF pulses
+     * nearer / farther, outside the camera's keys and the key queue.
+     */
+    if (q == Q_KEY_CODE_PGUP || q == Q_KEY_CODE_PGDN) {
+        if (down) {
+            int f = (int)pentax_af_focus + (q == Q_KEY_CODE_PGUP ? 50 : -50);
+
+            pentax_af_focus = MIN(MAX(f, 0), 1200);
+            qemu_log("pentax-af: scene-focus %u\n", pentax_af_focus);
+        }
+        return;
     }
     if (pentax_kq_down[q] == down ||
         pentax_kq_wr - pentax_kq_rd == ARRAY_SIZE(pentax_kq)) {

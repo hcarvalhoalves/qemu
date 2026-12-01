@@ -615,8 +615,8 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "1 = AF hardware: the M100 AF sensor and its line-sensor readout, "
         "A's 1 ms AF tick, the body AF motor and an F 50mm F1.4 AF lens "
         "(K-1 II: AF-S and AF-C focus on scene-focus, the AF beep plays, "
-        "focus-priority release waits for focus); "
-        "0 (default) = no AF sensor and an A lens, MF only");
+        "focus-priority release waits for focus; default); "
+        "0 = no AF sensor and an A lens, MF only");
     object_class_property_add_uint8_ptr(oc, "jack", &pentax_mcu_sw[4],
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "jack",
@@ -627,7 +627,9 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "scene-focus",
         "with af=1, the lens position at which the subject is sharp, in AF "
-        "motor pulses from the infinity end (0-1200, default 400)");
+        "motor pulses from the infinity end (0-1200, default 400); "
+        "settable at run time (qom-set, or Page Up / Page Down in the "
+        "window: 50 pulses nearer / farther)");
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",
