@@ -43,6 +43,7 @@ static const PentaxKey kp_keys[] = {
     { Q_KEY_CODE_R,           PK_ROW2, 0x08 },  /* sw_raw, Fx1 */
     { Q_KEY_CODE_F,           PK_ROW1, 0x10 },  /* sw_afmdsel */
     { Q_KEY_CODE_X,           PK_ROW2, 0x10 },  /* sw_flpop */
+    { Q_KEY_CODE_X,           PK_GP,   0x04 },  /* the same, PD.0 (io.c) */
     { Q_KEY_CODE_L,           PK_ROW2, 0x20, true },    /* sw_live */
     { Q_KEY_CODE_J,           PK_ROW1, 0x20, true },    /* AF/MF lever */
     { Q_KEY_CODE_V,           PK_ROW2, 0x40, true },    /* sw_movie */
@@ -180,6 +181,7 @@ static const PentaxBody kp_body = {
      * in the MakerNote, as the conversion predicts).
      */
     .thermistor = 423,
+    .board_id = 0x0F,           /* a production body (io.c) */
     /*
      * CIS: FUN_40606bac sends {81, reg >> 8, reg, val} through the SPI unit
      * (FUN_409fa850, select +0 bit 30). SHR regs 7/8 = AE lines / 2

@@ -111,13 +111,30 @@
  *    (FUN_40355838 calls the close request FUN_4035b3ec directly; its
  *    listener has no 0x400008 case), so SHC stays off. These hooks only run
  *    when the board ID (FUN_408f66dc, GPIO 0xD000202C b4/b3, 0xD0002028
- *    b1/b0) is not 0: with ID 0, as the board reads today, LiveViewService
- *    skips the shutter (FUN_4092ea7c sets +0x17e).
- *    Job 5 (capture), KP: with board ID 0 CaptureBayer FUN_40932ca8 skips
- *    the mechanics too (+0x17e: no PermitMirrorUp 0x403552e8 from
- *    FUN_4092efe8, no PermitExposure 0x403554f8; it calls FUN_4035564c
- *    instead of PermitMirrorDown 0x403555b0), so no drive event is posted.
- *    What the KP needs: the DspState wait (flag 0x1000, lr 0x40635518 in
+ *    b1/b0, io.c) is not 0; the board reads 0x0F, a production KP's (with
+ *    board-id=0 LiveViewService and CaptureBayer skip the mechanics,
+ *    +0x17e set by FUN_4092ea7c, and none of the KP drive hooks runs).
+ *    Job 5 (capture), KP, as on the K-1 II: PermitMirrorUp 0x403552e8 /
+ *    request FUN_4035b108 -> 0x400001, PermitExposure 0x403554f8 / request
+ *    FUN_4035b274 -> 0x400004, PermitMirrorDown 0x403555b0 -> +0x38 = 3,
+ *    0x400002, CaptureBayer's waits at lr 0x40934938 / 0x40934a2c ->
+ *    0x400005 / 0x400018, then the sequence end FUN_4035564c (what
+ *    CaptureBayer calls itself with ID 0) at PermitMirrorDown's return
+ *    sites (without it the GUI stayed in mode 259 and A stopped scanning
+ *    keys); an LV still has no mirror down, so there it runs after the
+ *    shutter close FUN_40355838 (SHC) returns to CaptureBayer, 0x40934b2c.
+ *    The release gate: ReleaseCheck FUN_4045eb5c's +0xed (A's
+ *    release lock, CpuCoreState bit 0x21, copied at 0x4045f688) is
+ *    cleared at 0x4045f68c while A has no AF sensor (the M100's SP line,
+ *    GPIO 0xD0002044 b2, reads high: af=0), where A never clears it;
+ *    without the hook no still released. With af=1 A keeps it set until
+ *    it focuses (AF-S, focus priority), and the KP's AF never focuses
+ *    yet, so there only MF (J) releases. PHOLD: the LV
+ *    still's shutter close FUN_40355838 waits with no timeout for the
+ *    power hold (FUN_4070c868, item 4), which the skipped drive task
+ *    holds; called from there it returns 1 (the K-1 II only asserts
+ *    IsPowerHoldOn there).
+ *    The DspState wait (flag 0x1000, lr 0x40635518 in
  *    FUN_40741154) gets the 1 ms timeout, and SRDT: FUN_405ee970 (Exif
  *    tag writer FUN_405d79ac, tag 0x241 via FUN_406fe87c) returns at once.
  *    It formats SricInformationService's date (ASCII digits at record
@@ -130,27 +147,12 @@
  *    FUN_40626d30, a 20-byte buffer at the same place) overflowed in
  *    H264ContentsWriteService, which took a data abort at 0x4022dc48 on
  *    the next tag (0x8C) with the overwritten this. ponytail: the tag's
- *    date is left empty; upgrade: an SRIC model that fills the record. Not needed on the KP (verified by runs
- *    without them): the release gate (it releases), the ShootingInformation
- *    guard (no abort) and the port 0x7e clear (no drive events).
+ *    date is left empty; upgrade: an SRIC model that fills the record.
  *    Job 7: CaptureBayer FUN_40932ca8, Tv at recipe +0x44, Av at +0x48
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
- *    BID, KP only: the viewfinder AE sensor runs only with a non-zero
- *    board ID. AeSensorService's gates FUN_4066361c / FUN_40663600 (its
- *    start FUN_4066b958 and VSYNC wait FUN_40663648), FUN_409ceaf0,
- *    AeSensorControl's FUN_40936760 (+0xC, "VALID_AE_SENSEOR_FUNC_CALL")
- *    and AeSensorExposureService's +0x1A0 (FUN_409d3e8c) all call
- *    FUN_408f66dc; for those five call sites (aes_lr) it returns 1, for
- *    every other caller the board's 0. With 0 the service never started
- *    and the viewfinder P / Tv / Av readouts stayed blank. ponytail: the
- *    ID a real KP reads is unknown, and a non-zero ID everywhere also
- *    turns on the mirror / shutter paths (CaptureBayer and LV +0x17E),
- *    the port set-up per ID (FUN_40313a3c) and more, which the board
- *    does not model; upgrade: the GPIO straps (0xD000202C b4/b3,
- *    0xD0002028 b1/b0) once those paths are.
- * Args: dir=HOSTDIR (holds A/ as written by respkg.py), drives=A (letters
+ * * Args: dir=HOSTDIR (holds A/ as written by respkg.py), drives=A (letters
  *       served from HOSTDIR), sric=0 / markers=0 to disable jobs 2 / 3,
  *       model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching the
  *       machine (-M pentax-k1ii / pentax-kp),
@@ -166,7 +168,7 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
-       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, APO, SRDT, BID,
+       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, APO, SRDT, PHOLD,
        CAPT,
        LVAE, LVS1, LVS2, NFN };
 /*
@@ -180,8 +182,10 @@ static const uint64_t fnpcs[2][NFN] = {
       0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
-      0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [WAIT] = 0x40741154,
-      [APO] = 0x404a8290, [SRDT] = 0x405ee970, [BID] = 0x408f66dc,
+      0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [MUP] = 0x4035b108,
+      0x4035b274, 0x403555b0, 0x40741154, [PMUP] = 0x403552e8, 0x403554f8,
+      [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
+      [PHOLD] = 0x4070c868, [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
 };
@@ -194,12 +198,12 @@ static const uint64_t fnpcs[2][NFN] = {
  * and lens Av (job 7).
  */
 static const struct {
-    uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav, aes_lr[5];
+    uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav;
 } mdls[2] = {
     { 0x40261a68, 0x3b, 0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10,
       0x08, 0x88 },
-    { 0x40354e1c, 0x38, 0x40635518, { 0 }, 0x44, 0x48, 0x0c, 0x84,
-      { 0x4066360c, 0x40663634, 0x409ceafc, 0x4093676c, 0x409d4058 } },
+    { 0x40354e1c, 0x38, 0x40635518, { 0x40934938, 0x40934a2c }, 0x44, 0x48,
+      0x0c, 0x84 },
 };
 static const uint64_t *fnpc = fnpcs[0];
 static int mdl;
@@ -209,11 +213,16 @@ static uint32_t shutter_this;
  * CaptureBayer, the shared release-phase byte (shared variable 0x69), B's
  * sleep(ms) and ReleaseService's sequence end FUN_402622E8 (this).
  */
-static const uint64_t mdn_ret[] = { 0x4038802c, 0x403897bc, 0x4038a97c,
-                                    0x4038b3cc };
+static const struct {
+    uint64_t ret[5];
+    uint32_t sleep, end;
+} mdn[2] = {
+    { { 0x4038802c, 0x403897bc, 0x4038a97c, 0x4038b3cc },
+      0x4067ab8c, 0x402622e8 },
+    { { 0x40931764, 0x409335dc, 0x40934ba8, 0x40935614, 0x40934b2c },
+      0x4074036c, 0x4035564c },
+};
 #define REL_PHASE 0x0120fc01u
-#define B_SLEEP   0x4067ab8cu
-#define SEQ_END   0x402622e8u
 #define SEQ_SETTLE_MS 10
 static int seq_end;
 /* user-data marker words: K-1 II 0x429ae0e0/e4/f8 = obj + 0x20/0x24/0x38 */
@@ -324,6 +333,13 @@ static void hit(unsigned int vcpu, void *ud)
     if (fn == RGATE) {
         uint8_t f = 0;
 
+        if (mdl == 1) {
+            /* KP: A's release lock, only without the M100 (see top) */
+            if (rdm(0xd0002044) & 4) {
+                wrm(rd(6) + 0xed, &f, 1);
+            }
+            return;
+        }
         /* +0xf0 only while A has no AF: AfAccessor +0xdb2 = 2 */
         if ((rdm(rdm(0x40185a04) + 0xdb0) >> 16 & 0xff) == 2) {
             wrm(rd(6) + 0xf0, &f, 1);
@@ -383,12 +399,9 @@ static void hit(unsigned int vcpu, void *ud)
         qemu_plugin_outs(s);
         return;
     }
-    if (fn == BID) {
-        for (unsigned i = 0; i < G_N_ELEMENTS(mdls[0].aes_lr); i++) {
-            if (rd(4) == mdls[mdl].aes_lr[i]) {
-                ret(1);                 /* KP: the AE sensor is fitted */
-                return;
-            }
+    if (fn == PHOLD) {
+        if (rd(4) == 0x40355854) {
+            ret(1);             /* KP: power hold, see top */
         }
         return;
     }
@@ -408,6 +421,9 @@ static void hit(unsigned int vcpu, void *ud)
         uint8_t st = 3;
 
         shutter_this = rd(0);
+        if (fn == SHC && mdl == 1) {
+            seq_end = 2;        /* KP LV still: ends after the close */
+        }
         if (fn != MDN) {
             return;
         }
@@ -416,8 +432,8 @@ static void hit(unsigned int vcpu, void *ud)
             uint8_t ph = 6;     /* the drive task's "mirror down" phase */
 
             wrm(REL_PHASE, &ph, 1);
-            seq_end = 2;
         }
+        seq_end = 2;
     }
     if (fn >= SHO_B && fn <= WAIT) {
         static const uint32_t ev[] = { 0x400007, 0x400008, 0x400001,
@@ -551,7 +567,7 @@ static void mdn_ret_hit(unsigned int vcpu, void *ud)
     }
     wr(4, (uint32_t)(uintptr_t)ud);
     wr(0, seq_end-- == 2 ? SEQ_SETTLE_MS : shutter_this);
-    qemu_plugin_set_pc(seq_end ? B_SLEEP : SEQ_END);
+    qemu_plugin_set_pc(seq_end ? mdn[mdl].sleep : mdn[mdl].end);
 }
 
 static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
@@ -567,8 +583,8 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                     insn, hit, QEMU_PLUGIN_CB_RW_REGS_PC, GINT_TO_POINTER(f));
             }
         }
-        for (size_t k = 0; mdl == 0 && k < G_N_ELEMENTS(mdn_ret); k++) {
-            if (va == mdn_ret[k]) {
+        for (size_t k = 0; k < G_N_ELEMENTS(mdn[0].ret); k++) {
+            if (va == mdn[mdl].ret[k]) {
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, mdn_ret_hit, QEMU_PLUGIN_CB_RW_REGS_PC,
                     (void *)(uintptr_t)va);

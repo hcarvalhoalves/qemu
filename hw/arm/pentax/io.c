@@ -509,12 +509,47 @@ uint8_t pentax_m100_xfer(uint8_t out)
 }
 
 static uint8_t pentax_pwr = 0x1E;
-static uint8_t pentax_gpkeys = 3;     /* bit0 SwR, bit1 AF start */
+static uint8_t pentax_gpkeys = 7;     /* bit0 SwR, 1 AF start, 2 PD.0 */
+
+/*
+ * KP board ID (BoardVer, B FUN_408F66DC): straps PB4 PB3 PA1 PA0 =
+ * 0xD000202C b4/b3, 0xD0002028 b1/b0 = ID bits 3..0, read once as inputs
+ * with pull-ups. A production KP reads 0x0F (Development Menu7 "BOARD VER
+ * 0x0F", fact from sinu0/pentax-kp-fw, facts only). From ID 2 B also reads
+ * P9.1 (0xD0002024 b1), the card door, high = closed; P0.5 (SwR), PD.1
+ * (AF start) and P9.1 all low would start the SD Writer. The mirror and
+ * shutter switches P3.7 / P6.2 read 0 at rest (RAM-like). PD.0
+ * (0xD0002034 b0) is the flash pop-up switch, active low (sinu0, facts
+ * only): from ID 2 B's switch sw_flpop (id 16) follows it instead of DPU
+ * row 2 bit 4, and while it reads 0 (flash up, not charged) ReleaseCheck
+ * FUN_4045EB5C never released (traced). The X key drives both. Each pin is
+ * driven only while its DDR (+0x100) bit is clear (input). 0 = not driven
+ * (the K-1 II; a KP with board-id=0 reads 0, the firmware's ID-0 paths).
+ */
+uint8_t pentax_board_id = 0xFF;       /* machine board-id; 0xFF = body's */
+
+static uint32_t pentax_strap(hwaddr pa, uint32_t word, uint32_t mask,
+                             uint32_t val)
+{
+    mask &= ~PENTAX_GPIO(pa + 0x100);
+    return (word & ~mask) | (val & mask);
+}
 
 static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
 {
     uint32_t p0b = PENTAX_GPIO(0xD000202C);
 
+    if (pentax_board_id) {
+        if (pa == 0xD000202C) {
+            word = pentax_strap(pa, word, 0x18, (pentax_board_id >> 2) << 3);
+        } else if (pa == 0xD0002028) {
+            word = pentax_strap(pa, word, 0x03, pentax_board_id);
+        } else if (pa == 0xD0002024) {
+            word = pentax_strap(pa, word, 0x02, 0x02);      /* door shut */
+        } else if (pa == 0xD0002034) {
+            word = pentax_strap(pa, word, 0x01, pentax_gpkeys >> 2);
+        }
+    }
     if (pa == 0xD0002000) {
         word = (word & ~0x20u) | (pentax_gpkeys & 1 ? 0x20 : 0);  /* SwR */
         if (pentax_body->af_ppu) {

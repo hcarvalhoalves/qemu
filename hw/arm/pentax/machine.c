@@ -27,7 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
- *        [,jack=0|1|2|3]
+ *        [,jack=0|1|2|3][,board-id=0..15]
  *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
  *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
  *   image B entry, in Secure SVC, MMU off). mmio-log records every write
@@ -266,6 +266,9 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
     int n;
 
     pentax_body = body;
+    if (!body->board_id || pentax_board_id == 0xFF) {
+        pentax_board_id = body->board_id;
+    }
     /* Device windows (page-table "device" sections), lowest priority. */
     static const struct {
         const char *name; hwaddr base; uint64_t size; bool log, quiet;
@@ -623,6 +626,13 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "KP only: the plug in the cable switch / microphone jack, sent as "
         "sub-MCU CpuSwitch byte 4: 0 (default) = none, 1 = a plug, "
         "2 = cable switch, 3 = microphone (status screen icon)");
+    object_class_property_add_uint8_ptr(oc, "board-id", &pentax_board_id,
+                                        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "board-id",
+        "KP only: the board ID its GPIO straps read (BoardVer), 0-15; "
+        "default 15 as on a production body; 0 takes the firmware's ID-0 "
+        "paths: no mirror or shutter drives, and the AE-sensor services "
+        "stay off (blank viewfinder P / Tv / Av readouts)");
     object_class_property_add_uint32_ptr(oc, "scene-focus", &pentax_af_focus,
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "scene-focus",
