@@ -98,7 +98,8 @@ static void af_udc_count(AfUdc *u, int n)
         af_hold = u == &af_udc[0] && (csr & 0x40);
     }
     W(u->base, u->cnt);
-    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 1 : 2));
+    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) |
+      ((n > 0) != (u == &af_udc[1] && pentax_body->af_enc_near_up) ? 1 : 2));
 }
 
 /* true if the write reset the count */
@@ -151,13 +152,19 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * count direction (FUN_40040870: 2 for direction 1, 1 for direction 0) and
  * re-drives |count| / 2 (FUN_40050e8c).
  * INF: so UDC3 counts towards 0 while the motor turns the commanded way,
- * and direction flags 1 / 2 mean up / down (with the opposite, AfMotor
- * re-drove 0x17 pulses for ever); 0x201 is the idle level, so a channel
- * drives by the fraction of time it is not at it; ch1 (direction 1) moves
- * the lens towards the closest-focus end; the encoder is on the motor, so
- * the lens follows it through AF_BACKLASH pulses of dead band. PWM
- * control is the MB91-style PCN (bit 15 CNTE, 14 STGR, 13 MDSE, 9 PGMS,
- * 5 IREN, 4 IRQF, 3-2 IRS, 0 OSEL): with IRS 0 a trigger sets IRQF.
+ * and its direction flags read 2 driving near, 1 driving far (with the
+ * opposite, AfMotor re-drove 0x17 pulses for ever); 0x201 is the idle
+ * level; ch1 (direction 1) moves the lens towards the closest-focus end;
+ * the encoder is on the motor, so the lens follows it through AF_BACKLASH
+ * pulses of dead band. The PWM channels: af_pwm_at, below.
+ * KP (PentaxBody.af_enc_near_up), FACT (KP image A, 0x4006DC34 ->
+ * 0x4005EB38): for a drive near A loads the remaining count negated (the
+ * K-1 II positive), reads the count back each tick (0x4006D9E8 /
+ * 0x4006E648) and sets the event timer to |count| / 2; the timer counts
+ * rising edges (0x4003CCEC: 0x80; 0x100 falling, 0x180 both). INF: the
+ * KP's UDC3 counts up driving near, its flags as the K-1 II's. F: with
+ * the K-1 II's sense the count ran away from 0, A read 280 pulses still
+ * to go at the subject and drove on to the near hard stop.
  * INF: without inertia the motor stopped dead on the brake: no edge followed
  * the end of a drive, so AfMotor never ended it (PWM_DRIVE_ERROR, AF-S
  * stuck mid-way); without edges between register accesses the stall clock
@@ -192,25 +199,140 @@ static void af_motor_tick(void *opaque)
     pentax_af_motor();
 }
 
-static double af_drive(hwaddr pwm)
+/*
+ * The motor's PWM ch1 / ch2 (base 0x2C012010 + 0x10 * i), MB91-style PPG.
+ * FACT (KP image A, the PWM driver 0x40039954..0x40039C60 and AfMotor's
+ * calls of it): PCN writes go through one read-modify-write that always
+ * writes IRQF as 1 (FUN_40039954: mask and value | 0x10), and A clears
+ * IRQF by writing it 0 (0x4003988C): IRQF is write-0-to-clear. Output
+ * modes (0x40039C60): 0 PWM (PGMS 0, OSEL 0), 1 inverted PWM (OSEL 1),
+ * 2 held low (0x200), 3 held high (0x201). A converts a drive's two times
+ * to counts at 843.75 kHz (CKS 3; x 0x34B / 1000 per us) and writes PCSR =
+ * t1 + t2, PDUT = t2 (0x4005E744 / 0x4005E7B0). The PWM driver's object
+ * for this block lists 225-228 per channel (constructor 0x400379B8).
+ * INF (MB91 PPG): a trigger (CNTE and STGR written 1; STGR reads 0)
+ * starts the count from PCSR; while running a trigger restarts it only
+ * with RTRG (bit 12). The output is low for PCSR - PDUT counts, then high
+ * for PDUT + 1, and OSEL inverts it; low drives the motor (held low,
+ * 0x200, is A's full drive). MDSE (bit 13, one-shot) stops the count at
+ * the end of its first cycle. IRQF is set by the IRS source: 00 a trigger,
+ * x1 a borrow (each cycle end); with IREN its interrupt is GIC 225 + i
+ * (INF: the driver's per-channel numbers).
+ * F: the count's borrow and one-shot matter to the KP. Its servo brakes a
+ * drive with a reverse one-shot pulse (0x7C35 / 0xFC35: one-shot,
+ * inverted, IREN, IRS borrow; cycle 0x22B, duty 0x22A: about 0.66 ms) and
+ * clears IRQF once it is set; with a channel that drove until written
+ * again, the pulse ran the lens to the far hard stop. And with the output
+ * low for PDUT + 1 counts whatever OSEL, AfMotor's slow drive (PWM, OSEL
+ * 0) sped up each time A lengthened t2 to slow it, without end.
+ * ponytail: the drive is the cycle's low fraction (no phase within a
+ * cycle); a duty match (IRS 10) sets no IRQF; CKS 3 is A's 843.75 kHz,
+ * the others 27 MHz / 4^CKS.
+ */
+typedef struct {
+    int64_t t0;                 /* the last (re)trigger, virtual ns */
+    int64_t tq;                 /* IRQF cleared (or the trigger) */
+    bool run;
+    bool irqf;
+} AfPwm;
+
+static AfPwm af_pwm[2];
+static QEMUTimer *af_pwm_tm[2];
+
+static void af_pwm_fire(void *opaque);
+
+#define AF_PWM(i) (0x2C012010 + 0x10 * (i))
+
+static int64_t af_pwm_period(int i)
 {
-    uint32_t c = R(pwm + 0xC);
+    uint32_t c = R(AF_PWM(i) + 0xC);
+    int cks = c >> 10 & 3;
+
+    return ((R(AF_PWM(i) + 4) & 0xFFFF) + 1) *
+           (cks == 3 ? 32 : 1 << 2 * cks) * (int64_t)1000000000 /
+           (int64_t)AF_PCLK_HZ;
+}
+
+/* bring channel i's count and IRQF to now; then its register and IRQ */
+static void af_pwm_at(int i)
+{
+    AfPwm *p = &af_pwm[i];
+    uint32_t c = R(AF_PWM(i) + 0xC);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t T = af_pwm_period(i), t = now;
+
+    if (!af_pwm_tm[i]) {
+        af_pwm_tm[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_pwm_fire,
+                                    (void *)(intptr_t)i);
+    }
+    if (p->run && (c & 0x2000) && t >= p->t0 + T) {
+        p->run = false;                 /* one-shot: one cycle */
+        t = p->t0 + T;
+        p->irqf |= (c & 4) && p->tq < t;
+    } else if (p->run && (c & 4) &&
+               (t - p->t0) / T > (p->tq - p->t0) / T) {
+        p->irqf = true;                 /* a borrow since IRQF cleared */
+    }
+    W(AF_PWM(i) + 0xC, (c & ~0x4010u) | (p->irqf ? 0x10 : 0));
+    qemu_set_irq(pentax_irq(225 + i), p->irqf && (c & 0x20));
+    /* the next event: a one-shot's end, or a borrow it interrupts on */
+    if (p->run && ((c & 0x2000) || ((c & 0x24) == 0x24 && !p->irqf))) {
+        timer_mod(af_pwm_tm[i], p->t0 + ((now - p->t0) / T + 1) * T);
+    } else {
+        timer_del(af_pwm_tm[i]);
+    }
+}
+
+static void af_pwm_fire(void *opaque)
+{
+    pentax_af_motor();
+    af_pwm_at((intptr_t)opaque);
+}
+
+/* A wrote PCN of channel i */
+static void af_pwm_wr(int i)
+{
+    AfPwm *p = &af_pwm[i];
+    uint32_t v = R(AF_PWM(i) + 0xC);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!(v & 0x10)) {
+        p->irqf = false;
+        p->tq = now;
+    }
+    if (!(v & 0x8000)) {
+        p->run = false;
+    } else if ((v & 0x4000) && (!p->run || (v & 0x1000))) {
+        p->run = true;
+        p->t0 = p->tq = now;
+        p->irqf |= !(v & 0xC);          /* IRS 00: the trigger */
+    }
+    W(AF_PWM(i) + 0xC, v & ~0x10u);     /* af_pwm_at sets IRQF */
+    af_pwm_at(i);
+}
+
+/* the fraction of time channel i drives (its output low) */
+static double af_drive(int i)
+{
+    uint32_t c = R(AF_PWM(i) + 0xC);
+    double h;
 
     if (c & 0x200) {
-        return c & 1 ? 0 : 1;
+        return c & 1 ? 0 : 1;           /* held at OSEL's level */
     }
-    if (!(c & 0x8000)) {
+    if (!(c & 0x8000) || !af_pwm[i].run) {
         return 0;
     }
-    return MIN(1.0, ((R(pwm + 8) & 0xFFFF) + 1.0) /
-                    ((R(pwm + 4) & 0xFFFF) + 1.0));
+    h = MIN(1.0, ((R(AF_PWM(i) + 8) & 0xFFFF) + 1.0) /
+                 ((R(AF_PWM(i) + 4) & 0xFFFF) + 1.0));
+    return c & 1 ? h : 1 - h;
 }
 
 /* Advance the lens to now; its pulses go to timer ch2 and UDC3 */
 void pentax_af_motor(void)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double v = (af_drive(0x2C012010) - af_drive(0x2C012020)) * AF_MOTOR_PPS;
+    double v = (af_drive(0) - af_drive(1)) * AF_MOTOR_PPS;
     double tau = v ? AF_TAU : AF_TAU_BRAKE;
     double dt = af_mt ? (now - af_mt) / 1e9 : 0, e = exp(-dt / tau);
     double m = af_motor + v * dt + (af_v - v) * tau * (1 - e), m0 = m;
@@ -245,7 +367,7 @@ void pentax_af_motor(void)
     if (af_mt && n) {
         pentax_tmr_pulse(2, abs(n));
         pentax_exiu_pulse(PENTAX_EXIU_AFM);
-        af_udc_count(&af_udc[1], -2 * n);
+        af_udc_count(&af_udc[1], (pentax_body->af_enc_near_up ? 2 : -2) * n);
         af_irq();
     }
     af_motor = m;
@@ -501,6 +623,9 @@ bool pentax_af_sync(hwaddr pa, bool wr)
     }
     if (i) {
         pentax_af_motor();
+        if (!wr && (pa == 0x2C01201C || pa == 0x2C01202C)) {
+            af_pwm_at(pa == 0x2C01202C);
+        }
     } else {
         af_catch_up(pa == af_udc[0].base + 0xC ||
                     (wr && pa >= af_udc[0].base && pa < af_udc[0].base + 0x18));
@@ -527,9 +652,8 @@ void pentax_af_wr(hwaddr pa)
     if (!af_tm) {
         af_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, af_fire, NULL);
     }
-    if ((pa == 0x2C01201C || pa == 0x2C01202C) &&
-        (R(pa) & 0xC000) == 0xC000) {
-        W(pa, R(pa) | 0x10);            /* PWM trigger: IRQF (IRS 0) */
+    if (pa == 0x2C01201C || pa == 0x2C01202C) {
+        af_pwm_wr(pa == 0x2C01202C);
     }
     if (af_udc_wr(&af_udc[i], pa & ~3ULL) && !i) {     /* a readout starts */
         af_hold = false;
@@ -597,14 +721,17 @@ void pentax_af_wr(hwaddr pa)
  * per pulse for every line type, the drive from a still measurement and
  * the one from the slow drive's measurements disagreed by about 3x (the
  * image separations: type 1 265 pairs, types 2 / 3 84 / 86): d is
- * AF_KP_PD_K / separation per pulse (INF, fitted: about 0.0027 per pulse
- * on type 1 and 0.0081 on types 2 / 3 make them agree; AF-S then settles
- * within 10 pulses of 800 and 400). Calibration knobs: AF_KP_PD_K,
- * AF_KP_PD_0.
+ * AF_KP_PD_K / separation per pulse (INF). AF_KP_PD_K is fitted on A's
+ * own drive counts: in a slow approach A loads UDC3 / the event timer with
+ * the pulses still to go (above), which at 0.70 came out 2.1 per pulse of
+ * real distance from every lens position (the drives overran by 2x and
+ * only A's re-measurements caught them); at 0.325 the count's end point
+ * is the subject within 2% (F: 184 counts at 612 for subject 800).
+ * Calibration knobs: AF_KP_PD_K, AF_KP_PD_0.
  */
 #define AF_PPU_AD_NS 1000000            /* INF: per line, a calibration knob */
 /* pixels of phase per AF pulse, times the image separation (pairs) */
-#define AF_KP_PD_K   0.70
+#define AF_KP_PD_K   0.325
 #define AF_KP_PD_0   0.0                /* phase at focus, pixels */
 
 /* the phase between an area's images, sep pairs apart, in pixels */

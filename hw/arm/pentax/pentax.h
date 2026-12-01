@@ -133,6 +133,7 @@ typedef struct PentaxBody {
     bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */
     bool ae_ppu_wd;                     /* AE wave detection in the PPU */
     bool af_ppu;                        /* AF lines read from the PPU */
+    bool af_enc_near_up;                /* UDC3 counts up driving near */
     double aewd_k;                      /* its scale, a calibration knob */
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
     uint32_t fd_stages[2];  /* AHFD stage lists (ROM): frontal, yaw 45 */

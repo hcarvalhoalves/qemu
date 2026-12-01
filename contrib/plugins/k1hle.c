@@ -116,13 +116,13 @@
  *    shutter close FUN_40355838 (SHC) returns to CaptureBayer, 0x40934b2c.
  *    The release gate: ReleaseCheck FUN_4045eb5c's +0xed (A's
  *    release lock, CpuCoreState bit 0x21, copied at 0x4045f688) is
- *    cleared at 0x4045f68c while A has no AF sensor (the M100's SP line,
- *    GPIO 0xD0002044 b2, reads high: af=0), where A never clears it;
- *    without the hook no still released. With af=1 A keeps it set until
- *    it focuses (AF-S, focus priority), and the KP's AF never focuses
- *    yet, so there only MF (J) releases. The LV still's shutter close
- *    FUN_40355838 waits for the power hold (FUN_4070c868, item 4): A's
- *    power hold, on from LV entry ("PH OFF->ON"), so it needs no hook.
+ *    cleared at 0x4045f68c while A has no AF sensor (AfAccessor
+ *    0x40202490 -> +0xda2 = 2: the M100 absent, af=0), where A never
+ *    clears it; without the hook no still released. With af=1 A clears
+ *    it itself once AF-S focuses (focus priority), as on the K-1 II.
+ *    The LV still's shutter close FUN_40355838 waits for the power hold
+ *    (FUN_4070c868, item 4): A's power hold, on from LV entry
+ *    ("PH OFF->ON"), so it needs no hook.
  *    The DspState wait (flag 0x1000, lr 0x40635518 in
  *    FUN_40741154) gets the 1 ms timeout. (Gone: SRDT, which made the
  *    SRIC date formatter of Exif tag 0x241, KP FUN_405ee970 / K-1 II
@@ -291,17 +291,14 @@ static void hit(unsigned int vcpu, void *ud)
 
         if (mdl == 1) {
             /*
-             * KP: A's release lock (+0xed). Without the M100 (SP high,
-             * af=0) A never clears it, so the hook does. With af=1 A keeps
-             * it set until AF-S focuses, which KP AF cannot do yet (its
-             * line picture is the K-1 II's, af.c), so the lock would never
-             * clear and no still would release on the default KP.
-             * ponytail: clear it regardless, so the default KP (af=1,
-             * board 0x0F) stays shootable. Ceiling: no focus priority on
-             * the KP (it releases whether or not AF reached the subject).
-             * Remove once KP AF-S focuses (the KP af_pixel, TODO).
+             * KP: A's release lock (+0xed), cleared only while A has no AF
+             * (AfAccessor 0x40202490 -> +0xda2 = 2, the M100 absent, af=0;
+             * set at 0x4005a9c8 as on the K-1 II), where A never clears it.
+             * With AF A clears it once AF-S has focused (focus priority).
              */
-            wrm(rd(6) + 0xed, &f, 1);
+            if ((rdm(0x40202490 + 0xda0) >> 16 & 0xff) == 2) {
+                wrm(rd(6) + 0xed, &f, 1);
+            }
             return;
         }
         /* +0xf0 only while A has no AF: AfAccessor +0xdb2 = 2 */
