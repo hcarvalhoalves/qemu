@@ -43,6 +43,8 @@
 #include "qapi/qapi-commands-machine.h"
 #include "qapi/qapi-commands-misc.h"
 #include "system/blockdev.h"
+#include "hw/core/boards.h"
+#include "qom/object.h"
 #include "qemu-version.h"
 #include "qemu/cutils.h"
 #include "qemu/main-loop.h"
@@ -1278,6 +1280,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void)openDocumentation:(NSString *)filename;
 - (IBAction) do_about_menu_item: (id) sender;
 - (void)adjustSpeed:(id)sender;
+- (void)setSubjectDistance:(id)sender;
 @end
 
 @implementation QemuCocoaAppController
@@ -1630,6 +1633,42 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     }
 }
 
+/*
+ * Asks for the machine's scene-focus (the PENTAX boards: where the subject
+ * is sharp, in AF motor pulses from the infinity end) and sets it.
+ */
+- (void)setSubjectDistance:(id)sender
+{
+    Object *m = OBJECT(qdev_get_machine());
+    __block uint64_t v;
+    NSAlert *alert = [NSAlert new];
+    NSTextField *field;
+
+    with_bql(^{
+        v = object_property_get_uint(m, "scene-focus", &error_abort);
+    });
+    field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 120, 24)];
+    [field setStringValue:[NSString stringWithFormat:@"%llu",
+                           (unsigned long long)v]];
+    [alert autorelease];
+    [field autorelease];
+    [alert setMessageText:@"Subject Distance"];
+    [alert setInformativeText:@"Lens position at which the subject is "
+                               "sharp, in AF motor pulses from the infinity "
+                               "end (0 = infinity, 1200 = closest)."];
+    [alert addButtonWithTitle:@"Set"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert setAccessoryView:field];
+    [[alert window] setInitialFirstResponder:field];
+    if ([alert runModal] != NSAlertFirstButtonReturn) {
+        return;
+    }
+    v = MIN(MAX([field integerValue], 0), 1200);
+    with_bql(^{
+        object_property_set_uint(m, "scene-focus", v, &error_abort);
+    });
+}
+
 /* Verifies if the user really wants to quit */
 - (BOOL)verifyQuit
 {
@@ -1845,6 +1884,21 @@ static void add_console_menu_entries(void)
 /* Make menu items for all removable devices.
  * Each device is given an 'Eject' and 'Change' menu item.
  */
+/* Machine > Subject Distance..., for a machine with scene-focus */
+static void add_machine_property_menu_items(void)
+{
+    NSMenu *menu = [[[NSApp mainMenu] itemWithTitle:@"Machine"] submenu];
+
+    if (!object_property_find(OBJECT(qdev_get_machine()), "scene-focus")) {
+        return;
+    }
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItem:[[[NSMenuItem alloc]
+                    initWithTitle:@"Subject Distance..."
+                           action:@selector(setSubjectDistance:)
+                    keyEquivalent:@""] autorelease]];
+}
+
 static void addRemovableDevicesMenuItems(void)
 {
     NSMenu *menu;
@@ -2144,6 +2198,7 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
      */
     add_console_menu_entries();
     addRemovableDevicesMenuItems();
+    add_machine_property_menu_items();
 
     dcl.con = qemu_console_lookup_default();
     kbd = qkbd_state_init(dcl.con);

@@ -877,19 +877,6 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                 QKeyCode_str(q), down ? "down" : "up");
         fflush(pentax_keys_log);
     }
-    /*
-     * Page Up / Page Down move the subject (scene-focus) 50 AF pulses
-     * nearer / farther, outside the camera's keys and the key queue.
-     */
-    if (q == Q_KEY_CODE_PGUP || q == Q_KEY_CODE_PGDN) {
-        if (down) {
-            int f = (int)pentax_af_focus + (q == Q_KEY_CODE_PGUP ? 50 : -50);
-
-            pentax_af_focus = MIN(MAX(f, 0), 1200);
-            qemu_log("pentax-af: scene-focus %u\n", pentax_af_focus);
-        }
-        return;
-    }
     if (pentax_kq_down[q] == down ||
         pentax_kq_wr - pentax_kq_rd == ARRAY_SIZE(pentax_kq)) {
         return;

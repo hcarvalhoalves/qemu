@@ -628,8 +628,8 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "scene-focus",
         "with af=1, the lens position at which the subject is sharp, in AF "
         "motor pulses from the infinity end (0-1200, default 400); "
-        "settable at run time (qom-set, or Page Up / Page Down in the "
-        "window: 50 pulses nearer / farther)");
+        "settable at run time (qom-set, or Machine > Subject Distance... "
+        "in the cocoa window)");
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",
