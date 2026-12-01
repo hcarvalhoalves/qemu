@@ -787,7 +787,8 @@ static void pentax_key(const PentaxKey *k, int q, bool down)
     };
     uint8_t *p = dst[k->dst];
 
-    if (k->qcode != q) {
+    if (k->qcode != q ||
+        (k->rev && (pentax_board_id >= 2) != (k->rev == PK_REV2))) {
         return;
     }
     if (k->toggle) {

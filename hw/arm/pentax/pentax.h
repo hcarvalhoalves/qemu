@@ -34,11 +34,17 @@ typedef enum {
     PK_MCUSW0,                              /* CpuSwitch byte 0 (sub-MCU) */
 } PentaxKeyDst;
 
-/* Host key -> active-low bit; toggle: each release flips the line. */
+/*
+ * Host key -> active-low bit; toggle: each release flips the line. rev:
+ * 0 every board, PK_REV01 only board IDs 0-1, PK_REV2 only 2 and up (the
+ * firmware's key scan for the board revision reads the switch elsewhere).
+ */
+enum { PK_REV01 = 1, PK_REV2 };
 typedef struct {
     int qcode;
     uint8_t dst, mask;
     bool toggle;
+    uint8_t rev;
 } PentaxKey;
 
 /*

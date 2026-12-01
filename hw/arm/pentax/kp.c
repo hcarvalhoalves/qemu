@@ -27,7 +27,11 @@
  * state for L. V = sw_movie (row 2 bit 6), the same kind of toggle: set,
  * the GUI enters movie live view (modes 2, 3); again, back to stills.
  * Row 1 bit 5 is sw_afmode, the AF/MF lever: J toggles it (set: the status
- * screen shows MF, with af=1 a half-press drives no AF). Reg 1 bits 0/1
+ * screen shows MF, with af=1 a half-press drives no AF). From board ID 2
+ * (a production KP reads 0x0F) A's scan FUN_400d2600 takes sw_raw,
+ * sw_afmdsel and sw_afmode from row 0 bits 3, 4, 5 (bitmap byte 1 bits 4,
+ * 5, 2; the scan below ID 2 from row 2 bit 3, row 1 bits 4, 5) and
+ * sw_flpop from PD.0 only, so R, F and J move there. Reg 1 bits 0/1
  * (ids 0x15/0x19) reach the bitmap but not the GUI's translator table
  * 0x40D976C4, not mapped.
  */
@@ -40,12 +44,15 @@ static const PentaxKey kp_keys[] = {
     { Q_KEY_CODE_DOWN,        PK_ROW1, 0x08 },
     { Q_KEY_CODE_BACKSPACE,   PK_ROW2, 0x80 },  /* erase / Fx2 */
     { Q_KEY_CODE_DELETE,      PK_ROW2, 0x80 },
-    { Q_KEY_CODE_R,           PK_ROW2, 0x08 },  /* sw_raw, Fx1 */
-    { Q_KEY_CODE_F,           PK_ROW1, 0x10 },  /* sw_afmdsel */
-    { Q_KEY_CODE_X,           PK_ROW2, 0x10 },  /* sw_flpop */
+    { Q_KEY_CODE_R,           PK_ROW2, 0x08, false, PK_REV01 }, /* sw_raw */
+    { Q_KEY_CODE_R,           PK_ROW0, 0x08, false, PK_REV2 },
+    { Q_KEY_CODE_F,           PK_ROW1, 0x10, false, PK_REV01 }, /* afmdsel */
+    { Q_KEY_CODE_F,           PK_ROW0, 0x10, false, PK_REV2 },
+    { Q_KEY_CODE_X,           PK_ROW2, 0x10, false, PK_REV01 }, /* sw_flpop */
     { Q_KEY_CODE_X,           PK_GP,   0x04 },  /* the same, PD.0 (io.c) */
     { Q_KEY_CODE_L,           PK_ROW2, 0x20, true },    /* sw_live */
-    { Q_KEY_CODE_J,           PK_ROW1, 0x20, true },    /* AF/MF lever */
+    { Q_KEY_CODE_J,           PK_ROW1, 0x20, true, PK_REV01 },  /* AF/MF */
+    { Q_KEY_CODE_J,           PK_ROW0, 0x20, true, PK_REV2 },
     { Q_KEY_CODE_V,           PK_ROW2, 0x40, true },    /* sw_movie */
 };
 
