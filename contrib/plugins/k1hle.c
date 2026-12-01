@@ -334,10 +334,18 @@ static void hit(unsigned int vcpu, void *ud)
         uint8_t f = 0;
 
         if (mdl == 1) {
-            /* KP: A's release lock, only without the M100 (see top) */
-            if (rdm(0xd0002044) & 4) {
-                wrm(rd(6) + 0xed, &f, 1);
-            }
+            /*
+             * KP: A's release lock (+0xed). Without the M100 (SP high,
+             * af=0) A never clears it, so the hook does. With af=1 A keeps
+             * it set until AF-S focuses, which KP AF cannot do yet (its
+             * line picture is the K-1 II's, af.c), so the lock would never
+             * clear and no still would release on the default KP.
+             * ponytail: clear it regardless, so the default KP (af=1,
+             * board 0x0F) stays shootable. Ceiling: no focus priority on
+             * the KP (it releases whether or not AF reached the subject).
+             * Remove once KP AF-S focuses (the KP af_pixel, TODO).
+             */
+            wrm(rd(6) + 0xed, &f, 1);
             return;
         }
         /* +0xf0 only while A has no AF: AfAccessor +0xdb2 = 2 */
