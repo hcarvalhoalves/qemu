@@ -124,19 +124,10 @@
  *    FUN_40355838 waits for the power hold (FUN_4070c868, item 4): A's
  *    power hold, on from LV entry ("PH OFF->ON"), so it needs no hook.
  *    The DspState wait (flag 0x1000, lr 0x40635518 in
- *    FUN_40741154) gets the 1 ms timeout, and SRDT: FUN_405ee970 (Exif
- *    tag writer FUN_405d79ac, tag 0x241 via FUN_406fe87c) returns at once.
- *    It formats SricInformationService's date (ASCII digits at record
- *    +0xC..+0x1A, FUN_40449ca8) with "%04d:%02d:%02d %02d:%02d:%02d" into
- *    a 20-byte buffer; with no SRIC the record is zeros, every field is
- *    -48 or less, the 36-character string overwrote the caller's saved
- *    registers and ImageContentsWriteService took a data abort at
- *    0x406accb8. The K-1 II's FUN_4050f76c is the same and is hooked too:
- *    its movie MakerNote (H264MakernoteEntryDataSetter, tag 0x241 via
- *    FUN_40626d30, a 20-byte buffer at the same place) overflowed in
- *    H264ContentsWriteService, which took a data abort at 0x4022dc48 on
- *    the next tag (0x8C) with the overwritten this. ponytail: the tag's
- *    date is left empty; upgrade: an SRIC model that fills the record.
+ *    FUN_40741154) gets the 1 ms timeout. (Gone: SRDT, which made the
+ *    SRIC date formatter of Exif tag 0x241, KP FUN_405ee970 / K-1 II
+ *    FUN_4050f76c, return at once; the board's SRIC now sends the
+ *    version record it formats, io.c.)
  *    Job 7: CaptureBayer FUN_40932ca8, Tv at recipe +0x44, Av at +0x48
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
@@ -157,7 +148,7 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 enum { MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP,
-       PEXP, APO, SRDT, CAPT, LVAE, LVS1, LVS2, NFN };
+       PEXP, APO, CAPT, LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
  * hooked on that firmware (see the KP paragraph above for why).
@@ -165,12 +156,12 @@ enum { MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP,
 static const uint64_t fnpcs[2][NFN] = {
     { 0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
       0x4057b5dc, 0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0,
-      0x40262040, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
+      0x40262040, 0x404b41b0, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { [MARK] = 0x404998ec, 0x40355690, [SHO_B] = 0x40355718,
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
-      [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
+      [RGATE] = 0x4045f68c, [APO] = 0x404a8290,
       [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
@@ -181,21 +172,21 @@ static const uint64_t fnpcs[2][NFN] = {
  * that changes them is still hooked, so the plugin warns that the change may
  * be bypassed. The warning prints the sum found, which is how a new hook's
  * entry is filled in. ponytail: only the first 16 bytes; a patch deeper in
- * a function the plugin replaces whole (APO, SRDT) still goes unseen.
+ * a function the plugin replaces whole (APO) still goes unseen.
  */
 static const char *const fnname[NFN] = {
     "MARK", "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT",
-    "RGATE", "PMUP", "PEXP", "APO", "SRDT", "CAPT", "LVAE", "LVS1", "LVS2",
+    "RGATE", "PMUP", "PEXP", "APO", "CAPT", "LVAE", "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
     { 0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
       0xedfc5c80, 0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a,
-      0xd65e6655, 0xad1cb1f9, 0x516dd142, 0x191ec52a, 0x99b95b21,
+      0xd65e6655, 0xad1cb1f9, 0x191ec52a, 0x99b95b21,
       0x3cbfa664, 0x3cbfa664,
       0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
     { 0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
       0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
-      0xd65e6655, 0xb3953cca, 0x516dd142, 0xc5668372, 0xede1d0d1,
+      0xd65e6655, 0xb3953cca, 0xc5668372, 0xede1d0d1,
       0xbc27c260, 0xbc27c260,
       0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
 };
@@ -367,10 +358,6 @@ static void hit(unsigned int vcpu, void *ud)
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             m[2]);
         qemu_plugin_outs(s);
-        return;
-    }
-    if (fn == SRDT) {
-        ret(0);                 /* SRIC date not formatted (see top) */
         return;
     }
     if (fn == WAIT && rd(4) == mdls[mdl].dsp_lr) {

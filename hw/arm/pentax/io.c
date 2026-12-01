@@ -309,16 +309,39 @@ bool pentax_mcu_selected(void)
  * DAT_40a52b24[1]) with Mrhs / Rshs as a request / acknowledge pair
  * (FUN_40265e40), and the In frame 'Y' with no data is what B's
  * communication step FUN_403ac4f0 takes as nothing to report.
- * ponytail: the SRIC boots once per power-on and has nothing to report
- * (no shake data, no SricInformationService record, no sensor-shift moves);
- * replies to B's commands (FUN_4036a238) when SR / pixel shift matter.
+ * In frames carry [cmd][seg][13 data][byte sum], like B's; a record of more
+ * than 13 bytes comes in segments, which B joins per cmd (FUN_4025a2f4)
+ * and hands to SricInformationService (slot 0x40, FUN_4032d7dc: 'B' gyro
+ * filter 9 bytes, 'N' version 24, 'Y' shake reduction 26; table
+ * 0x40a53870). Traced (K-1 II, lldb): the 'N' record below reaches
+ * SetVersionInformationData FUN_4032d72c as sent.
+ * ponytail: the SRIC boots once per power-on, sends its version record once
+ * and has nothing else to report (no shake data, no gyro filter record, no
+ * sensor-shift moves); replies to B's commands (FUN_4036a238) when SR /
+ * pixel shift matter.
  */
 static struct {
     bool cs, upload, run;   /* frame open, data frame next, program runs */
     unsigned pos;
     uint8_t cmd;
     uint32_t word, sum;
-} pentax_sric;
+    uint8_t ocmd, isum;     /* run: B's frame command, In frame's sum */
+    int ver_seg;            /* 'N' segment to send, -1 before, 2 = sent */
+} pentax_sric = { .ver_seg = -1 };
+
+/*
+ * The 'N' version record (SricInformationService, 24 bytes, GetInformation
+ * FUN_4032dbb0): +0 two u16 / one u32, +4 u32 (item 3, the third value of
+ * MakerNote tag 0x241), +8 year as four ASCII digits, +12 a packed byte,
+ * +13..+22 month, day, hour, minute, second as two ASCII digits each, +23
+ * low nibble. ponytail: the real values (the SRIC program's version and
+ * date) are unknown; all '0' digits format to "0000:00:00 00:00:00", which
+ * fits the tag writer's 20-byte buffer (zeros overflowed it).
+ */
+static const uint8_t pentax_sric_ver[24] = {
+    [8] = '0', '0', '0', '0', 0, '0', '0', '0', '0', '0', '0', '0', '0',
+    '0', '0',
+};
 
 uint8_t pentax_sric_xfer(uint8_t out)
 {
@@ -335,7 +358,26 @@ uint8_t pentax_sric_xfer(uint8_t out)
         return 0;
     }
     if (pentax_sric.run) {
-        return p == 0 || p == 15 ? 'Y' : 0;
+        /* In frame [cmd][seg][13 data][byte sum]: 'N' segments, else 'Y' */
+        int seg = pentax_sric.ver_seg;
+        bool ver = seg >= 0 && seg < 2;
+        unsigned i = seg * 13 + p - 2;
+        uint8_t in = 0;
+
+        if (p == 15) {
+            return pentax_sric.isum;
+        }
+        if (p == 0) {
+            pentax_sric.ocmd = out;
+            pentax_sric.isum = 0;
+            in = ver ? 'N' : 'Y';
+        } else if (p == 1) {
+            in = ver ? seg : 0;
+        } else if (ver && i < sizeof(pentax_sric_ver)) {
+            in = pentax_sric_ver[i];
+        }
+        pentax_sric.isum += in;
+        return in;
     }
     switch (p) {
     case 0:
@@ -368,6 +410,19 @@ static void pentax_sric_scs(bool low)
         pentax_sric.sum = 0;
     } else if (pentax_sric.cmd == 0xE2) {
         pentax_sric.run = true;
+    } else if (pentax_sric.run && pentax_sric.pos >= 16) {
+        /*
+         * The version record goes out from the frame after B's first
+         * status poll (cmd 0x02, after its set-up frames 0x04 / 0x1F and,
+         * on the K-1 II, 0x76), one segment per frame. INF: when a real
+         * SRIC sends it is not known; the record sent with the first set-up
+         * frame instead (K-1 II) cost B a 200 ms retry.
+         */
+        if (pentax_sric.ver_seg >= 0 && pentax_sric.ver_seg < 2) {
+            pentax_sric.ver_seg++;
+        } else if (pentax_sric.ver_seg < 0 && pentax_sric.ocmd == 0x02) {
+            pentax_sric.ver_seg = 0;
+        }
     }
 }
 
