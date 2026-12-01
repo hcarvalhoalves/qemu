@@ -160,6 +160,7 @@
  * Build: see prime-iv/emulator/EMULATION.md. SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <glib.h>
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -189,6 +190,35 @@ static const uint64_t fnpcs[2][NFN] = {
       [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
 };
+/*
+ * Hook guard: FNV-1a of the 16 stock bytes at each hooked PC (fnpcs[], then
+ * mdn[].ret), checked once when the PC is translated. A firmware or patch
+ * that changes them is still hooked, so the plugin warns that the change may
+ * be bypassed. The warning prints the sum found, which is how a new hook's
+ * entry is filled in. ponytail: only the first 16 bytes; a patch deeper in
+ * a function the plugin replaces whole (OPEN..GSIZE, APO, SRDT) still goes
+ * unseen.
+ */
+static const char *const fnname[NFN] = {
+    "OPEN", "CLOSE", "READ", "SEEK", "GSIZE", "SRIC", "MARK", "SHO", "SHC",
+    "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT", "RGATE", "PMUP", "PEXP",
+    "APO", "SRDT", "PHOLD", "CAPT", "LVAE", "LVS1", "LVS2",
+};
+static const uint32_t fnsum[2][NFN + 5] = {
+    { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0,
+      0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca, 0xedfc5c80,
+      0x723e63b3, 0xeb9b90df, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a, 0xd65e6655,
+      0xad1cb1f9, 0x516dd142, 0, 0x191ec52a, 0x99b95b21, 0x3cbfa664,
+      0x3cbfa664,
+      0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
+    { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0x1add4724,
+      0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0, 0x25910d81,
+      0xacef8304, 0xc76eb127, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b, 0xd65e6655,
+      0xb3953cca, 0x516dd142, 0xf4938a0d, 0xc5668372, 0xede1d0d1, 0xbc27c260,
+      0xbc27c260,
+      0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
+};
+static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
 /*
  * Per-firmware constants: ReleaseService drive-event listener (this, event,
  * arg) and its state byte; the WAIT hook's callers: DspState (lr gets a
@@ -578,6 +608,29 @@ static void mdn_ret_hit(unsigned int vcpu, void *ud)
     qemu_plugin_set_pc(seq_end ? mdn[mdl].sleep : mdn[mdl].end);
 }
 
+static void guard(int i, uint64_t va)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    uint32_t h = 0x811c9dc5;
+
+    if (checked & 1ull << i) {
+        return;
+    }
+    checked |= 1ull << i;
+    if (!qemu_plugin_read_memory_vaddr(va, b, 16)) {
+        return;
+    }
+    for (int k = 0; k < 16; k++) {
+        h = (h ^ b->data[k]) * 0x01000193;
+    }
+    if (h != fnsum[mdl][i]) {
+        fprintf(stderr, "k1hle: WARNING: firmware differs at hooked PC "
+                "0x%08" PRIx64 " (%s, sum 0x%08x, stock 0x%08x): the hook "
+                "may bypass the change\n", va, i < NFN ? fnname[i] : "SEQ",
+                h, fnsum[mdl][i]);
+    }
+}
+
 static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
 {
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
@@ -587,12 +640,14 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         for (int f = 0; f < NFN; f++) {
             if (fnpc[f] && va == fnpc[f] && (f != SRIC || sric) &&
                 (f != MARK || markers) && (f != APO || !apo)) {
+                guard(f, va);
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, hit, QEMU_PLUGIN_CB_RW_REGS_PC, GINT_TO_POINTER(f));
             }
         }
         for (size_t k = 0; k < G_N_ELEMENTS(mdn[0].ret); k++) {
             if (va == mdn[mdl].ret[k]) {
+                guard(NFN + k, va);
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, mdn_ret_hit, QEMU_PLUGIN_CB_RW_REGS_PC,
                     (void *)(uintptr_t)va);
