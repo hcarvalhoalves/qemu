@@ -85,7 +85,6 @@ static const PentaxDial kp_dials[] = {
  * TriggerShutDown(3) (door open).
  */
 static const PentaxMcuReply kp_mcu[] = {
-    { 0x01, 0, 8 }, { 0x05, 0, 5 }, { 0x06, 0, 64 },
     { 0x40, 3 }, { 0x41, 5 }, { 0x47, 4 }, { 0x4E, 10 }, { 0x51, 39 },
     { 0x53, 2 }, { 0x58, 2 }, { 0x5E, 39 }, { 0x5F, 26 }, { 0x72, 1 },
     { 0x73, 1 }, { 0x74, 1 }, { 0x7E, 5 }, { 0x7F, 1 },

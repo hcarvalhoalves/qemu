@@ -54,13 +54,9 @@ typedef struct {
     int dec, inc;
 } PentaxDial;
 
-/*
- * A command the sub-MCU answers, its reply length and B's own frame length
- * for that command (tx > 13: B sends it in several segments, and the reply
- * follows the last one).
- */
+/* A CpuInformation command the sub-MCU answers, and its reply length. */
 typedef struct {
-    uint8_t cmd, len, tx;
+    uint8_t cmd, len;
 } PentaxMcuReply;
 
 /*
