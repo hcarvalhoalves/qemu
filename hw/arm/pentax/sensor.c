@@ -1896,12 +1896,93 @@ static int pentax_fd_load(uint32_t addr, PentaxFdWeak *wk)
     return nw;
 }
 
+/* One scale of a scan: window side and step, each weak's corners */
+typedef struct {
+    int64_t st, side;
+    int d, o;
+    int off[PENTAX_FD_NW][16];
+    int8_t cf[PENTAX_FD_NW][16];
+} PentaxFdStep;
+
+/* Rows [r0, r1) of a scan's (scale, window row) list; one thread */
+typedef struct {
+    const int64_t *ii, *i2;
+    const PentaxFdWeak *wk;
+    const PentaxFdStep *sp;
+    const int *rk, *ry;             /* row i: scale sp[rk[i]], top ry[i] */
+    uint32_t w, h;
+    int nw, pose, r0, r1, n;
+    double cs, sn;
+    bool mir;
+    PentaxFdCand c[PENTAX_FD_NC];
+} PentaxFdRows;
+
+static gpointer pentax_fd_rows(gpointer opaque)
+{
+    PentaxFdRows *r = opaque;
+    uint32_t w = r->w, h = r->h, x, y;
+    int ri, i, j;
+
+    for (ri = r->r0; ri < r->r1; ri++) {
+        const PentaxFdStep *p = &r->sp[r->rk[ri]];
+        int64_t st = p->st, side = p->side;
+
+        y = r->ry[ri];
+        for (x = p->o; x + side <= w; x += p->d) {
+            const int64_t *b = r->ii + y * (w + 1) + x;
+            const int64_t *b2 = r->i2 + y * (w + 1) + x;
+            int64_t e = side * (w + 1) + side, n = side * side;
+            int64_t s1 = b[e] - b[side] - b[e - side] + b[0];
+            int64_t s2 = b2[e] - b2[side] - b2[e - side] + b2[0];
+            double sd = sqrt(MAX(s2 * n - s1 * s1, 0)) / n;
+            int64_t n9 = 484 / MAX(sd, 1), sum = 0;
+            double u, v;
+            int cx, cy;
+
+            for (i = 0; sd >= 4 && i < r->nw; i++) {
+                int64_t fv = 0;
+
+                for (j = 0; j < 16 && p->cf[i][j]; j++) {
+                    fv += p->cf[i][j] * b[p->off[i][j]];
+                }
+                fv = (fv * 1048576 / (st * st) * n9) >> r->wk[i].sh;
+                sum += r->wk[i].votes[MIN(MAX((fv >> 5) + 32, 0), 63)];
+                if (sum < r->wk[i].thr) {
+                    break;
+                }
+            }
+            if (sd < 4 || i < r->nw) {
+                continue;
+            }
+            u = x + side / 2 - w / 2.0;
+            v = y + side / 2 - h / 2.0;
+            cx = lround(w / 2.0 + u * r->cs - v * r->sn);
+            cy = lround(h / 2.0 + u * r->sn + v * r->cs);
+            if (r->mir) {
+                cx = w - cx;
+            }
+            if (cx < side / 2 || cy < side / 2 || cx + side / 2 > w ||
+                cy + side / 2 > h) {
+                continue;               /* the library drops it */
+            }
+            if (r->n >= PENTAX_FD_NC) {
+                return NULL;            /* the caller keeps the first NC */
+            }
+            r->c[r->n++] = (PentaxFdCand){ sum, p - r->sp, cx, cy, side,
+                                           r->pose };
+        }
+    }
+    return NULL;
+}
+
 /*
  * One pass of a stage over img (w x h, the captured Y turned by roll
  * degrees about its centre, mirrored first if mir); the windows that pass
  * go to c[] with the pose, their centres turned back into the captured
  * frame (the library turns a track's square by its roll the same way,
- * FUN_4059840C: source = centre + R(roll) (u, v), y down).
+ * FUN_4059840C: source = centre + R(roll) (u, v), y down). The window rows
+ * are split over the host's cores (up to 8) and the candidates joined in
+ * scan order (scale, row, column), so c[] is as a single pass would fill it.
  */
 static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
                            const PentaxFdWeak *wk, int nw, uint32_t nsteps,
@@ -1909,10 +1990,15 @@ static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
                            PentaxFdCand *c, int *nc)
 {
     g_autofree int64_t *ii = g_new0(int64_t, (w + 1) * (h + 1) * 2);
+    g_autofree PentaxFdStep *sp = g_new(PentaxFdStep, PENTAX_FD_NS);
+    g_autofree int *rk = g_new(int, PENTAX_FD_NS * (h + 1));
+    g_autofree int *ry = g_new(int, PENTAX_FD_NS * (h + 1));
+    g_autofree int64_t *cost = g_new(int64_t, PENTAX_FD_NS * (h + 1) + 1);
+    g_autofree PentaxFdRows *job = g_new(PentaxFdRows, 8);
+    GThread *th[8];
     int64_t *i2 = ii + (w + 1) * (h + 1);
-    double cs = cos(roll * M_PI / 180), sn = sin(roll * M_PI / 180);
     uint32_t x, y;
-    int i, j, k;
+    int i, j, k, nr = 0, nt, r0;
 
     for (y = 0; y < h; y++) {                       /* integral images */
         for (x = 0; x < w; x++) {
@@ -1922,15 +2008,18 @@ static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
             i2[o] = p * p + i2[o - 1] + i2[o - w - 1] - i2[o - w - 2];
         }
     }
+    cost[0] = 0;
     for (k = 0; k < MIN(nsteps, PENTAX_FD_NS); k++) {
+        PentaxFdStep *p = &sp[k];
         int64_t st = pentax_ahip_step(k), side = 1 + st * 21 / 1024;
-        int d = MAX(2, side / 16), o = o2 ? d / 2 : 0;
-        int off[PENTAX_FD_NW][16];
-        int8_t cf[PENTAX_FD_NW][16];
 
         if (!st || side > MIN(w, h)) {
             continue;
         }
+        p->st = st;
+        p->side = side;
+        p->d = MAX(2, side / 16);
+        p->o = o2 ? p->d / 2 : 0;
         for (i = 0; i < nw; i++) {          /* corner offsets at this step */
             const int8_t (*tm)[5] = pentax_fd_terms[wk[i].t - (wk[i].t > 13 ?
                                                                12 : 9)];
@@ -1944,50 +2033,39 @@ static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
                 int r = sc[5] + tm[j][1] * sc[0] + tm[j][2] * sc[1];
                 int q = sc[4] + tm[j][3] * sc[2] + tm[j][4] * sc[3];
 
-                cf[i][j] = tm[j][0];
-                off[i][j] = MIN(MAX(r, 0), side) * (w + 1) +
-                            MIN(MAX(q, 0), side);
+                p->cf[i][j] = tm[j][0];
+                p->off[i][j] = MIN(MAX(r, 0), side) * (w + 1) +
+                               MIN(MAX(q, 0), side);
             }
         }
-        for (y = o; y + side <= h; y += d) {
-            for (x = o; x + side <= w; x += d) {
-                int64_t *b = ii + y * (w + 1) + x, *b2 = i2 + y * (w + 1) + x;
-                int64_t e = side * (w + 1) + side, n = side * side;
-                int64_t s1 = b[e] - b[side] - b[e - side] + b[0];
-                int64_t s2 = b2[e] - b2[side] - b2[e - side] + b2[0];
-                double sd = sqrt(MAX(s2 * n - s1 * s1, 0)) / n;
-                int64_t n9 = 484 / MAX(sd, 1), sum = 0;
-                double u, v;
-                int cx, cy;
+        for (y = p->o; y + side <= h; y += p->d) {
+            rk[nr] = k;
+            ry[nr] = y;
+            cost[nr + 1] = cost[nr] + (w - side - p->o) / p->d + 1;
+            nr++;
+        }
+    }
+    /* contiguous row ranges of about equal window counts */
+    nt = MIN(MAX(g_get_num_processors(), 1), 8);
+    for (i = 0, r0 = 0; i < nt; i++) {
+        int r1 = r0;
 
-                for (i = 0; sd >= 4 && i < nw; i++) {
-                    int64_t fv = 0;
-
-                    for (j = 0; j < 16 && cf[i][j]; j++) {
-                        fv += cf[i][j] * b[off[i][j]];
-                    }
-                    fv = (fv * 1048576 / (st * st) * n9) >> wk[i].sh;
-                    sum += wk[i].votes[MIN(MAX((fv >> 5) + 32, 0), 63)];
-                    if (sum < wk[i].thr) {
-                        break;
-                    }
-                }
-                if (sd < 4 || i < nw || *nc >= PENTAX_FD_NC) {
-                    continue;
-                }
-                u = x + side / 2 - w / 2.0;
-                v = y + side / 2 - h / 2.0;
-                cx = lround(w / 2.0 + u * cs - v * sn);
-                cy = lround(h / 2.0 + u * sn + v * cs);
-                if (mir) {
-                    cx = w - cx;
-                }
-                if (cx < side / 2 || cy < side / 2 || cx + side / 2 > w ||
-                    cy + side / 2 > h) {
-                    continue;               /* the library drops it */
-                }
-                c[(*nc)++] = (PentaxFdCand){ sum, k, cx, cy, side, pose };
-            }
+        while (r1 < nr && cost[r1] < cost[nr] * (i + 1) / nt) {
+            r1++;
+        }
+        if (i == nt - 1) {
+            r1 = nr;
+        }
+        job[i] = (PentaxFdRows){ ii, i2, wk, sp, rk, ry, w, h, nw, pose,
+                                 r0, r1, 0, cos(roll * M_PI / 180),
+                                 sin(roll * M_PI / 180), mir };
+        th[i] = g_thread_new("pentax-fd", pentax_fd_rows, &job[i]);
+        r0 = r1;
+    }
+    for (i = 0; i < nt; i++) {
+        g_thread_join(th[i]);
+        for (j = 0; j < job[i].n && *nc < PENTAX_FD_NC; j++) {
+            c[(*nc)++] = job[i].c[j];
         }
     }
 }
