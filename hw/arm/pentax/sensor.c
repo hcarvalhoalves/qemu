@@ -1397,8 +1397,12 @@ static void pentax_aes_frame(void)
  * driver 0x13A (FUN_409fe148) as event 0x120B001 -> flag 0x4000, which
  * FUN_40667334 polls with no timeout. WaveCorrect (FUN_409dbf38) reads the
  * result: a 12-byte header, then four planes (R, Gr, Gb, B: INF) of rows
- * of 32 u16, 30 cells and two black cells (columns 30-31, subtracted for
- * type 1), into a 45 x 30 grid. Rows per plane by type: 0 and 1: 45, one
+ * of 32 u16, 30 picture cells and two black cells, into a 45 x 30 grid.
+ * The 30 picture cells land at AEMeteringSegments rows R = (cell + 4) mod 32,
+ * i.e. the picture starts at buffer cell 28 and wraps (28..31, 0..25); the
+ * two black cells are 26 and 27 (subtracted for type 1). (FACT: a ramp probe,
+ * cell C -> value (C+1), gave output rows 0-3 from cells 28-31 and row 4 from
+ * cell 0.) Rows per plane by type: 0 and 1: 45, one
  * per grid row; 2: 46 (rows 1-22 -> grid 2k - 1, rows 23-45 -> 2(k - 23));
  * 3: 10 (rows 1-4 -> grid 10k - 5.., rows 5-9 -> 10(k - 5).., 5 grid rows
  * each); row 0 of types 2 and 3 is not read.
@@ -1408,11 +1412,16 @@ static void pentax_aes_frame(void)
  * (pentax_aes_k: the same AFE, its register set-up traced identical) times
  * PentaxBody.aewd_k, clipped to 0xFFFF; the type taken as the latched
  * readout mode m, the registers latched at the batch's last write (0x31;
- * the KP never re-arms PWCH0). ponytail: the 0x24xx window registers are
- * not decoded (30 x 45 cells over the whole scene, one scene pixel per
- * cell), black 0, the header 0; the grid orientation (cell column = scene
- * row, grid row = scene column from the right, as the K-1 II's sensor) is
- * INF (a shot's AEMeteringSegments come out the scene's way round).
+ * the KP never re-arms PWCH0). The 30 picture cells are written at buffer
+ * cells (c + 28) mod 32 so they reach AEMeteringSegments rows 0..29 in scene
+ * order (before this the fill started at cell 0, so rows 2-3 fell on the
+ * empty black cells 30/31 and the vertical axis was rotated by 4).
+ * ponytail: the 0x24xx window registers are not decoded (30 x 45 cells over
+ * the whole scene, one scene pixel per cell), the two black cells 0, the
+ * header 0; the grid orientation (cell column = scene row, grid row = scene
+ * column from the right, as the K-1 II's sensor) is INF. A shot's
+ * AEMeteringSegments plane 0 then correlates positively with the scene (id
+ * orientation), as a real KP's does (measured against KP DNGs read in place).
  */
 static uint8_t pentax_aewd[12 + 4 * 46 * 64];
 
@@ -1432,7 +1441,8 @@ static void pentax_aewd_frame(void)
 
             pentax_raw_cell(44 - o, 45, c, 30, 16, 1, q);
             for (p = 0; p < 4; p++) {
-                stw_le_p(pentax_aewd + 12 + (p * rows[t] + r) * 64 + c * 2,
+                stw_le_p(pentax_aewd + 12 +
+                         (p * rows[t] + r) * 64 + (c + 28) % 32 * 2,
                          MIN(lrint(q[p] * k), 0xFFFF));
             }
         }
