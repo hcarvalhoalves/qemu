@@ -1,18 +1,15 @@
 /*
  * k1hle: high-level stand-ins that let the K-1 II firmware reach its GUI on
- * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, six jobs
- * (numbered as they were; job 1 is gone):
+ * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, five
+ * jobs (numbered as they were; jobs 1 and 2 are gone):
  *
  * 1. (gone) The A: drive is a FAT volume in the NAND image (mknand.py) and
  *    the firmware reads it through its own FTL; the plugin used to serve
  *    it from a host directory at CFileSystemService's Open/Close/Read/
  *    Seek/GetSize.
- * 2. SRIC result OK. The startup listener (KP 0x404e0088) maps event 0x11003
- *    (SRIC NG) to flag 0x10 and 0x11002 (OK) to 8; FUN_406d9b50 sets
- *    startup-info byte 0 = !(flag & 0x10), and DspOnly is chosen unless it is
- *    non-zero. KP only: the K-1 II's SRIC is a board model (io.c), and
- *    boots. ponytail: rewrites 0x11003 to 0x11002 at the listener; upgrade:
- *    the KP's SRIC pins in that model.
+ * 2. (gone) SRIC result OK: the KP's SRIC boots on the board's model (io.c)
+ *    as the K-1 II's does; the plugin used to rewrite its NG event 0x11003
+ *    to OK 0x11002 at the KP's startup listener 0x404e0088.
  * 3. First-boot markers. 0xA55A5AA5 at 0x429ae0e0/e4/f8 (B: user data) make
  *    the GUI start in mode 1 instead of LanguageSetMode 159. ponytail: written
  *    on every entry to FUN_40460bf0, at [[this + 0xa0] + 0xc] + 0x20/0x24/
@@ -93,9 +90,8 @@
  *      exposure (FACT), so the lens and the sensor move together; read at
  *      the next run only, the change came about 5 frames after the
  *      compensation and threw the P-mode AE off by up to 3 EV.
- * PENTAX KP 1.31 (model=kp): jobs 1, 2, 3 and 6 at the KP addresses in
- *    fnpcs[1] (CFileSystemService vtable 0x40E0F230, startup listener
- *    0x404E0088, mode select 0x404998EC with language mode 148, markers at
+ * PENTAX KP 1.31 (model=kp): jobs 3 and 6 at the KP addresses in
+ *    fnpcs[1] (mode select 0x404998EC with language mode 148, markers at
  *    0x430ABCDC/E0/F4, TriggerShutDown 0x404A8290), found by matching the
  *    K-1 II code. Job 4, shutter open only: PermitShutterOpen 0x40355690
  *    (state +0x38 = 4, clears flag 0x100) tail-calls the drive request
@@ -145,7 +141,7 @@
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
- * * Args: sric=0 / markers=0 to disable jobs 2 / 3,
+ * * Args: markers=0 to disable job 3,
  *       model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching the
  *       machine (-M pentax-k1ii / pentax-kp),
  *       apo=1 to keep the firmware's auto power off.
@@ -160,18 +156,18 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-enum { SRIC, MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE,
-       PMUP, PEXP, APO, SRDT, PHOLD, CAPT, LVAE, LVS1, LVS2, NFN };
+enum { MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP,
+       PEXP, APO, SRDT, CAPT, LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0, 0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
+    { 0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
       0x4057b5dc, 0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0,
       0x40262040, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
-    { 0x404e0088, 0x404998ec, 0x40355690, [SHO_B] = 0x40355718,
+    { [MARK] = 0x404998ec, 0x40355690, [SHO_B] = 0x40355718,
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
       [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
@@ -188,19 +184,18 @@ static const uint64_t fnpcs[2][NFN] = {
  * a function the plugin replaces whole (APO, SRDT) still goes unseen.
  */
 static const char *const fnname[NFN] = {
-    "SRIC", "MARK", "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN",
-    "WAIT", "RGATE", "PMUP", "PEXP", "APO", "SRDT", "PHOLD", "CAPT", "LVAE",
-    "LVS1", "LVS2",
+    "MARK", "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT",
+    "RGATE", "PMUP", "PEXP", "APO", "SRDT", "CAPT", "LVAE", "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
-    { 0, 0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
+    { 0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
       0xedfc5c80, 0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a,
-      0xd65e6655, 0xad1cb1f9, 0x516dd142, 0, 0x191ec52a, 0x99b95b21,
+      0xd65e6655, 0xad1cb1f9, 0x516dd142, 0x191ec52a, 0x99b95b21,
       0x3cbfa664, 0x3cbfa664,
       0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
-    { 0x1add4724, 0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
+    { 0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
       0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
-      0xd65e6655, 0xb3953cca, 0x516dd142, 0xf4938a0d, 0xc5668372, 0xede1d0d1,
+      0xd65e6655, 0xb3953cca, 0x516dd142, 0xc5668372, 0xede1d0d1,
       0xbc27c260, 0xbc27c260,
       0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
 };
@@ -242,7 +237,7 @@ static const struct {
 static int seq_end;
 /* user-data marker words: K-1 II 0x429ae0e0/e4/f8 = obj + 0x20/0x24/0x38 */
 static const uint32_t marker[] = { 0x20, 0x24, 0x38 };
-static bool sric = true, markers = true, apo;
+static bool markers = true, apo;
 static struct qemu_plugin_register *rg[8];
 static const char *rn[] = { "r0", "r1", "r2", "r3", "lr", "cpsr", "r4", "r8" };
 
@@ -300,13 +295,6 @@ static void hit(unsigned int vcpu, void *ud)
     int fn = GPOINTER_TO_INT(ud);
     uint32_t r1 = rd(1);
 
-    if (fn == SRIC) {
-        if (r1 == 0x11003) {
-            wr(1, 0x11002);
-            qemu_plugin_outs("k1hle: SRIC NG -> OK\n");
-        }
-        return;
-    }
     if (fn == RGATE) {
         uint8_t f = 0;
 
@@ -510,7 +498,7 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         uint64_t va = qemu_plugin_insn_vaddr(insn);
 
         for (int f = 0; f < NFN; f++) {
-            if (fnpc[f] && va == fnpc[f] && (f != SRIC || sric) &&
+            if (fnpc[f] && va == fnpc[f] &&
                 (f != MARK || markers) && (f != APO || !apo)) {
                 guard(f, va);
                 qemu_plugin_register_vcpu_insn_exec_cb(
@@ -548,9 +536,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                                            int argc, char **argv)
 {
     for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "sric=0")) {
-            sric = false;
-        } else if (!strcmp(argv[i], "markers=0")) {
+        if (!strcmp(argv[i], "markers=0")) {
             markers = false;
         } else if (!strcmp(argv[i], "model=k1")) {
             fnpc = fnpcs[mdl = 0];

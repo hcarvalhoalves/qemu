@@ -127,7 +127,7 @@ typedef struct PentaxBody {
     unsigned nppu;
     uint32_t tmr_irqs;                  /* timer channels with underflow IRQ */
     bool sric_cs_pullup;                /* SRIC CS high until first driven */
-    bool sric;                          /* SRIC model (K-1 II pins, io.c) */
+    bool sric;                          /* SRIC model (io.c) */
     bool lv_exiu_pulse;                 /* EXIU ch 30 pulse per LV frame */
     bool jpeg_rate_size;                /* rate passes use +0x1C/+0x18 size */
     bool ae_afe_spi;                    /* AE-sensor AFE on the SPI unit */

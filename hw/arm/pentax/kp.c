@@ -150,6 +150,7 @@ static const PentaxBody kp_body = {
      * it high (a pull-up, inferred); exact wiring unknown.
      */
     .sric_cs_pullup = true,
+    .sric = true,               /* the K-1 II's boot protocol and pins */
     /*
      * EXIU ch 30 (GIC 0xDA): its handler FUN_40989710 (r1 == 0xda) posts
      * 0x5025001 to LiveViewService, which sets flag 8 (FUN_406708ec,

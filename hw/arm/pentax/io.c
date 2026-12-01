@@ -287,7 +287,8 @@ bool pentax_mcu_selected(void)
 }
 
 /*
- * Shake-reduction IC (SRIC, "SAMBA-Z"), K-1 II.
+ * Shake-reduction IC (SRIC, "SAMBA-Z"), K-1 II; the KP's (A:\KB581s.bin)
+ * boots on the same pins and protocol (verified: "SRIC Boot Finish").
  * B's SricCommunication (Create at 0x40265518) shares MFS ch2 with the MCU.
  * Pins (port objects dumped as for the MCU; ext-int id = EXIU ch):
  *  Scs   0xD000201C bit6 out, active low around each frame
