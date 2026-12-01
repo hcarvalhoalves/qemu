@@ -1440,6 +1440,24 @@ static void pentax_aewd_frame(void)
     cpu_enable_ticks();
 }
 
+/*
+ * A unit end that comes more than 5 ms late is moved to 10 ms from now:
+ * the virtual clock jumped over the guest (with -icount's sleep, an idle
+ * guest's clock warps by the host time until the vCPU thread wakes, so a
+ * loaded host overshoots every deadline in between; with icount off, a
+ * descheduled vCPU thread), and the guest must first run what came due in
+ * the jump (seen: a 55 ms late LV unit end with QEMU stopped 120 ms).
+ * INF: the cause of the KP's m_PpuObReadComp assertion under host load
+ * (CaptureBayerService.cpp:3171, no file): a readout end in the same jump
+ * as CaptureWorkerService's 30 ms sleep, before that task reads the PPU's
+ * OB (register 0x50, FUN_405dff78); not reproduced. With sleep=off a
+ * unit ends on time, so exact replays are unchanged.
+ * ponytail: a fixed grace; a real dependency (the end after the OB read)
+ * if 10 ms of guest time ever is not enough.
+ */
+#define PENTAX_UNIT_LATE (5 * SCALE_MS)
+#define PENTAX_UNIT_GRACE (10 * SCALE_MS)
+
 static void pentax_unit_done(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next = INT64_MAX;
@@ -1447,6 +1465,15 @@ static void pentax_unit_done(void *opaque)
     bool b2y;
     int i;
 
+    for (i = 0; i < 8; i++) {
+        if (now - pentax_due[i] > PENTAX_UNIT_LATE &&
+            (i < 7 ? pentax_pw_pend >> i & 1 : pentax_b2y_pend)) {
+            qemu_log("pentax: unit %d ends %" PRId64
+                     " ms late, moved\n", i,
+                     (now - pentax_due[i]) / SCALE_MS);
+            pentax_due[i] = now + PENTAX_UNIT_GRACE;
+        }
+    }
     for (i = 0; i < 7; i++) {
         if (pentax_pw_pend >> i & 1 && pentax_due[i] <= now) {
             done |= 1u << i;
