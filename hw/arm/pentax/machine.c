@@ -603,6 +603,12 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "the sensor-raw frame's own exposure T:ISO[:F] (its DNG ExposureTime, "
         "ISO and FNumber, e.g. 1/160:400:8; default 1/125:100:8): the frame "
         "is scaled by the programmed exposure over this");
+    object_class_property_add_uint32_ptr(oc, "sensor-raw-black",
+                                         &pentax_sraw_black,
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "sensor-raw-black",
+        "the sensor-raw frame's black level (its DNG BlackLevel, default "
+        "64); the frame is rebased to black 64 at load");
     object_class_property_add_uint8_ptr(oc, "af", &pentax_af,
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "af",

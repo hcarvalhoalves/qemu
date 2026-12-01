@@ -188,7 +188,8 @@ static void pentax_nr_done(void *opaque)
  * gain (register 0x9A) is not modelled.
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
-static uint32_t pentax_mech[3];         /* the mechanism mock, see below */
+uint32_t pentax_sraw_black = 64;        /* the file's black (DNG BlackLevel) */
+static uint32_t pentax_mech[4];         /* the mechanism mock, see below */
 
 /*
  * The raw's T (us) and F (x 100) as the firmware's 1/8-EV codes give them,
@@ -384,8 +385,10 @@ static const MemoryRegionOps pentax_mech_ops = {
  * viewfinder AE sensor's (pitch 0x260, see the AE sensor below), skipped. pentax_sraw_at = the frame's line 0. Samples scale by k =
  * 2^scene-ev x gain / (ISO_raw / 100) x t / T_raw x (F_raw / F)^2 (gain at
  * the readout, see the CIS above; t, F from the mechanism mock):
- * (v - 64) x k + 64, clipped to 0..16318 (both known raws' DNG BlackLevel /
- * WhiteLevel).
+ * (v - 64) x k + black, clipped to 0..16382 - black, black = the trim
+ * unit's +0x0C (FACT, K-1 II: 0x40 at ISO 400, 0x400 at ISO 6400, as the
+ * DNGs' BlackLevel, which rises from 64 above ISO 800; their WhiteLevel is
+ * 16382 - BlackLevel; the frame is rebased to 64 at load).
  * ponytail: the whole frame lands at the start, the same frame every shot; a
  * per-shot list when a test needs it.
  */
@@ -430,6 +433,7 @@ static void pentax_sraw_readout(int n)
     uint32_t p = PENTAX_W20(0x20044920 + n * 0x100);
     uint32_t k = w && w <= 0x8000 ? p / (w * 2) : 0;
     uint32_t ph = k ? PENTAX_W20(t + 0x50) % k : 0;
+    int bl = PENTAX_W20(t + 0x0C) & 0x3FFF ?: 64;
     double e = pentax_still_k();
     g_autofree uint16_t *lut = NULL, *row = NULL;
 
@@ -442,12 +446,12 @@ static void pentax_sraw_readout(int n)
                  "file's size, not copied\n", w, h, p);
         return;
     }
-    if (e != 1) {
+    if (e != 1 || bl != 64) {
         lut = g_new(uint16_t, 0x4000);
         row = g_new(uint16_t, w);
         for (y = 0; y < 0x4000; y++) {
-            lut[y] = cpu_to_le16(MIN(MAX(lrint(((int)y - 64) * e) + 64, 0),
-                                     16318));
+            lut[y] = cpu_to_le16(MIN(MAX(lrint(((int)y - 64) * e) + bl, 0),
+                                     16382 - bl));
         }
     }
     cpu_disable_ticks();    /* host copy time is not guest time: the */
@@ -465,8 +469,9 @@ static void pentax_sraw_readout(int n)
     }
     cpu_enable_ticks();
     qemu_log("pentax: sensor-raw readout -> 0x%08x pitch %u %ux%u line %u "
-             "x %.3f (t %u us, F %.2f)\n", a, p, w, h, ph, e, pentax_mech[0],
-             pentax_mech[1] / 100.0);
+             "x %.3f black %d (t %u us, F %.2f, ISO %u, gain %.3f)\n", a, p,
+             w, h, ph, e, bl, pentax_mech[0], pentax_mech[1] / 100.0,
+             pentax_mech[3], pentax_cis_gain(pentax_cis_reg));
     pentax_sraw_at = a - ph * w * 2;
 }
 
@@ -623,16 +628,11 @@ static bool pentax_develop(void)
     uint32_t wh = PENTAX_W20(0x20061144) & 0x1FFF;
     uint32_t ctl = PENTAX_W20(0x20061204), sh = PENTAX_W20(0x20045018) & 0xF;
     /*
-     * PZSFTA2, the offset after the ELF filter: -16 (the file's black 64
-     * >> 2) up to ISO 800, -32 at ISO 1600, -64 at ISO 3200 (FACT, develop
-     * log): the real black doubles with the ISO above 800 (INF: a PRO
-     * digital gain that scales the black too), while the board's readout
-     * keeps the file's black. Taking 64 off cut every sample by 48: R, the
-     * lowest in daylight, went to 0 and the picture blue. ponytail: never
-     * subtract more than the file's black.
+     * PZSFTA2, the offset after the ELF filter: minus the readout's black
+     * >> 2 (FACT: -16 at ISO 400, -256 at ISO 6400 with the trim black
+     * 0x40 / 0x400, see the readout).
      */
-    int ofs0 = sextract32(PENTAX_W20(0x20041A04), 0, 11);
-    int ofs = MAX(ofs0, -(64 >> MIN(PENTAX_W20(0x20045018) & 0xF, 6)));
+    int ofs = sextract32(PENTAX_W20(0x20041A04), 0, 11);
     int c, x, y, i;
     uint32_t cs = PENTAX_W20(0x20061104) >> 16 & 3, xo = cs == 1 || cs == 2;
     uint32_t yo = cs == 1 || cs == 3, wbr = PENTAX_W20(0x2006004C);
@@ -690,7 +690,7 @@ static bool pentax_develop(void)
              "EE %x/%x CLPF %x PZSFTA2 %d WB %x/%x OFS %x/%x LV %x/%x\n",
              ww, wh, hs, vs, ctl,
              PENTAX_W20(0x20060900), PENTAX_W20(0x20060980),
-             PENTAX_W20(0x20060BA0), ofs0, wbr, wbg, PENTAX_W20(0x20060040),
+             PENTAX_W20(0x20060BA0), ofs, wbr, wbg, PENTAX_W20(0x20060040),
              PENTAX_W20(0x20060044), lv0, lv1);
     yl = g_malloc(8192);
     cl = g_malloc(8192);
@@ -2487,5 +2487,19 @@ void pentax_sensor_load(void)
     }
     if (!pentax_sraw) {
         pentax_bars(pentax_geo);
+    } else if (pentax_sraw_black != 64) {
+        /*
+         * Every stage takes the frame's black as 64, the DNG BlackLevel up
+         * to ISO 800; the camera stores 128..1024 above it (FACT: K-1 II
+         * ISO 5000 1024). Left in, the AE metered the extra black as light
+         * (dark pictures) and WB gained it (magenta), so the frame is
+         * rebased to black 64 once here.
+         */
+        uint16_t *f = (uint16_t *)pentax_sraw;
+
+        for (i = 0; i < pentax_sraw_len / 2; i++) {
+            f[i] = cpu_to_le16(MAX((int)le16_to_cpu(f[i]) -
+                                   (int)pentax_sraw_black, 0) + 64);
+        }
     }
 }
