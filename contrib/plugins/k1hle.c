@@ -55,10 +55,10 @@
  *    in MF, and keeps it set while it cannot focus (FACT, traced), so f0 is
  *    cleared only while A has no AF (AfAccessor 0x40185a04 -> +0xdb2 = 2,
  *    the M100 absent), where A never clears it;
- *    the DspState wait at lr 0x4055c5a0 (flag 0x1000) gets a 1 ms timeout
- *    (r3 = 1); FUN_404e6e10 (MakerNote tag 0x404) returns at once when its
- *    ShootingInformation [this+0x64] is NULL (else a data abort at
- *    0x404e6e1c in ImageContentsWriteService). Image A: B's release sends
+ *    not hooked any more: the DspState wait at lr 0x4055c5a0 (flag 0x1000)
+ *    gets its flag with no timeout, and MakerNote tag 0x404's
+ *    ShootingInformation (FUN_404e6e10, [this + 0x64]) is never NULL
+ *    (both traced over four stills). Image A: B's release sends
  *    A "Sequence request" 0x71 with byte 0x40 (FUN_40092044 stores it at
  *    CC-comm +0xf6, 0x40092160); A's 24 Hz tick FUN_40001aec then takes the
  *    in-sequence branch (FUN_40001a54 tests bit 6) and stops scanning
@@ -74,9 +74,7 @@
  *    FUN_402622E8 (phase 0, 0x71 with 0), see mdn_ret_hit.
  *    ponytail: mirror and exposure complete instantly and the release
  *    gate is forced; upgrade with reload-timer IRQs (A's 1 ms tick, which
- *    should clear the gate) plus the encoder inputs. The DspState reply
- *    and ShootingInformation are skipped, not modelled: post 0x401001C
- *    from a sub-MCU/SRIC model and find why FUN_405d92a0's object is NULL.
+ *    should clear the gate) plus the encoder inputs.
  * 6. No auto power off. SwitchService's TriggerShutDown 0x404B41B0 (this,
  *    cause) returns at once for cause 1, auto power off (inferred: it comes
  *    about a minute after the last key). Other causes (card door 3,
@@ -168,7 +166,7 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
-       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, SHINF, APO, SRDT, BID,
+       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, APO, SRDT, BID,
        CAPT,
        LVAE, LVS1, LVS2, NFN };
 /*
@@ -179,7 +177,7 @@ static const uint64_t fnpcs[2][NFN] = {
     { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0,
       0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
       0x4057beb8, 0x40262200, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
-      0x404e6e10, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
+      0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
       0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [WAIT] = 0x40741154,
@@ -190,14 +188,15 @@ static const uint64_t fnpcs[2][NFN] = {
 /*
  * Per-firmware constants: ReleaseService drive-event listener (this, event,
  * arg) and its state byte; the WAIT hook's callers: DspState (lr gets a
- * 1 ms timeout) and CaptureBayer's two drive waits (0x400005, 0x400018);
+ * 1 ms timeout; KP only, see job 5) and CaptureBayer's two drive waits
+ * (0x400005, 0x400018);
  * the Tv and Av bytes in CaptureBayer's recipe and the LV AE's cfg pointer
  * and lens Av (job 7).
  */
 static const struct {
     uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav, aes_lr[5];
 } mdls[2] = {
-    { 0x40261a68, 0x3b, 0x4055c5a0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10,
+    { 0x40261a68, 0x3b, 0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10,
       0x08, 0x88 },
     { 0x40354e1c, 0x38, 0x40635518, { 0 }, 0x44, 0x48, 0x0c, 0x84,
       { 0x4066360c, 0x40663634, 0x409ceafc, 0x4093676c, 0x409d4058 } },
@@ -392,12 +391,6 @@ static void hit(unsigned int vcpu, void *ud)
     }
     if (fn == SRDT) {
         ret(0);                 /* SRIC date not formatted (see top) */
-        return;
-    }
-    if (fn == SHINF) {
-        if (!rdm(rd(0) + 0x64)) {
-            ret(0);
-        }
         return;
     }
     if (fn == WAIT && rd(4) == mdls[mdl].dsp_lr) {
