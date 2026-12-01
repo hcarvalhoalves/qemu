@@ -1,20 +1,12 @@
 /*
  * k1hle: high-level stand-ins that let the K-1 II firmware reach its GUI on
- * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, seven jobs:
+ * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, six jobs
+ * (numbered as they were; job 1 is gone):
  *
- * 1. A: drive from a host directory. Image B's CFileSystemService (vtable
- *    0x40DD08AC) is intercepted at function entry and the call returns at
- *    once with our result:
- *      Open    0x40635008 (this, path, mode, &handle) -> bool
- *      Close   0x406350FC (this, handle) -> bool
- *      Read    0x40635188 (this, handle, buf, size) -> bool
- *      Seek    0x406352E4 (this, handle, off, whence) -> bool
- *      GetSize 0x406353FC (this, handle, &size) -> bool
- *    The files are the A: package inside fwdc240b.bin (prime-iv/firmware/respkg.py).
- *    Paths not found on the host fall through to the firmware (empty NAND).
- *    ponytail: replaces a NAND model; whence 0/1/2 = SET/CUR/END (likely),
- *    handles are fake pointers 0xBF000000 + 8n never dereferenced by callers.
- *    Upgrade: Denali data DMA plus a Pentax FTL/FAT image.
+ * 1. (gone) The A: drive is a FAT volume in the NAND image (mknand.py) and
+ *    the firmware reads it through its own FTL; the plugin used to serve
+ *    it from a host directory at CFileSystemService's Open/Close/Read/
+ *    Seek/GetSize.
  * 2. SRIC result OK. The startup listener (KP 0x404e0088) maps event 0x11003
  *    (SRIC NG) to flag 0x10 and 0x11002 (OK) to 8; FUN_406d9b50 sets
  *    startup-info byte 0 = !(flag & 0x10), and DspOnly is chosen unless it is
@@ -155,8 +147,7 @@
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
- * * Args: dir=HOSTDIR (holds A/ as written by respkg.py), drives=A (letters
- *       served from HOSTDIR), sric=0 / markers=0 to disable jobs 2 / 3,
+ * * Args: sric=0 / markers=0 to disable jobs 2 / 3,
  *       model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching the
  *       machine (-M pentax-k1ii / pentax-kp),
  *       apo=1 to keep the firmware's auto power off.
@@ -171,23 +162,20 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
-       MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP, APO, SRDT, PHOLD,
-       CAPT,
-       LVAE, LVS1, LVS2, NFN };
+enum { SRIC, MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE,
+       PMUP, PEXP, APO, SRDT, PHOLD, CAPT, LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0,
-      0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
-      0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
-      0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
+    { 0, 0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
+      0x4057b5dc, 0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0,
+      0x40262040, 0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
-    { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
-      0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [MUP] = 0x4035b108,
-      0x4035b274, 0x4035b3e8, 0x40741154, [PMUP] = 0x403552e8, 0x403554f8,
+    { 0x404e0088, 0x404998ec, 0x40355690, [SHO_B] = 0x40355718,
+      [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
+      [PMUP] = 0x403552e8, 0x403554f8,
       [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
       [PHOLD] = 0x4070c868, [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
@@ -199,26 +187,23 @@ static const uint64_t fnpcs[2][NFN] = {
  * that changes them is still hooked, so the plugin warns that the change may
  * be bypassed. The warning prints the sum found, which is how a new hook's
  * entry is filled in. ponytail: only the first 16 bytes; a patch deeper in
- * a function the plugin replaces whole (OPEN..GSIZE, APO, SRDT) still goes
- * unseen.
+ * a function the plugin replaces whole (APO, SRDT) still goes unseen.
  */
 static const char *const fnname[NFN] = {
-    "OPEN", "CLOSE", "READ", "SEEK", "GSIZE", "SRIC", "MARK", "SHO", "SHC",
-    "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT", "RGATE", "PMUP", "PEXP",
-    "APO", "SRDT", "PHOLD", "CAPT", "LVAE", "LVS1", "LVS2",
+    "SRIC", "MARK", "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN",
+    "WAIT", "RGATE", "PMUP", "PEXP", "APO", "SRDT", "PHOLD", "CAPT", "LVAE",
+    "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
-    { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0,
-      0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca, 0xedfc5c80,
-      0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a, 0xd65e6655,
-      0xad1cb1f9, 0x516dd142, 0, 0x191ec52a, 0x99b95b21, 0x3cbfa664,
-      0x3cbfa664,
+    { 0, 0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
+      0xedfc5c80, 0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a,
+      0xd65e6655, 0xad1cb1f9, 0x516dd142, 0, 0x191ec52a, 0x99b95b21,
+      0x3cbfa664, 0x3cbfa664,
       0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
-    { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0x1add4724,
-      0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0, 0x25910d81,
-      0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b, 0xd65e6655,
-      0xb3953cca, 0x516dd142, 0xf4938a0d, 0xc5668372, 0xede1d0d1, 0xbc27c260,
-      0xbc27c260,
+    { 0x1add4724, 0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
+      0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
+      0xd65e6655, 0xb3953cca, 0x516dd142, 0xf4938a0d, 0xc5668372, 0xede1d0d1,
+      0xbc27c260, 0xbc27c260,
       0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
 };
 static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
@@ -259,10 +244,6 @@ static const struct {
 static int seq_end;
 /* user-data marker words: K-1 II 0x429ae0e0/e4/f8 = obj + 0x20/0x24/0x38 */
 static const uint32_t marker[] = { 0x20, 0x24, 0x38 };
-#define HBASE 0xBF000000u
-#define NH 64
-static struct { GBytes *data; uint32_t pos; } fh[NH];
-static const char *dir = ".", *drives = "A";
 static bool sric = true, markers = true, apo;
 static struct qemu_plugin_register *rg[8];
 static const char *rn[] = { "r0", "r1", "r2", "r3", "lr", "cpsr", "r4", "r8" };
@@ -316,44 +297,10 @@ static void ret(uint32_t v)         /* return v from the hooked function */
     qemu_plugin_set_pc(lr & ~1u);
 }
 
-static GBytes *load(const char *path)
-{
-    g_autofree char *rel = g_strdup(path + 2);
-    char d[2] = { path[0], 0 }, *c;
-    gsize n;
-
-    for (char *p = rel; *p; p++) {
-        if (*p == '\\') {
-            *p = '/';
-        }
-    }
-    g_autofree char *hp = g_build_filename(dir, d, rel, NULL);
-    if (g_file_get_contents(hp, &c, &n, NULL)) {
-        return g_bytes_new_take(c, n);
-    }
-    /* FAT is case-insensitive: retry the leaf name */
-    g_autofree char *dn = g_path_get_dirname(hp);
-    g_autofree char *bn = g_path_get_basename(hp);
-    GDir *gd = g_dir_open(dn, 0, NULL);
-    const char *e;
-    GBytes *r = NULL;
-
-    while (gd && !r && (e = g_dir_read_name(gd))) {
-        g_autofree char *hp2 = g_build_filename(dn, e, NULL);
-        if (!g_ascii_strcasecmp(e, bn) && g_file_get_contents(hp2, &c, &n, NULL)) {
-            r = g_bytes_new_take(c, n);
-        }
-    }
-    if (gd) {
-        g_dir_close(gd);
-    }
-    return r;
-}
-
 static void hit(unsigned int vcpu, void *ud)
 {
-    int fn = GPOINTER_TO_INT(ud), s = -1;
-    uint32_t r1 = rd(1), r2 = rd(2), r3 = rd(3);
+    int fn = GPOINTER_TO_INT(ud);
+    uint32_t r1 = rd(1);
 
     if (fn == SRIC) {
         if (r1 == 0x11003) {
@@ -513,77 +460,6 @@ static void hit(unsigned int vcpu, void *ud)
         }
         return;
     }
-    if (fn == OPEN) {
-        char path[96] = { 0 };
-        g_autoptr(GByteArray) b = g_byte_array_new();
-        GBytes *data = NULL;
-
-        for (int i = 0; i < 95; i++) {
-            g_byte_array_set_size(b, 0);
-            if (!qemu_plugin_read_memory_vaddr(r1 + i, b, 1) || !b->data[0]) {
-                break;
-            }
-            path[i] = b->data[0];
-        }
-        if (path[0] && path[1] == ':' && strchr(drives, path[0])) {
-            data = load(path);
-        }
-        g_autofree char *m = g_strdup_printf("k1hle: open %s -> %s\n", path,
-                                             data ? "served" : "passthru");
-        qemu_plugin_outs(m);
-        for (int i = 0; data && i < NH; i++) {
-            if (!fh[i].data) {
-                uint32_t h = HBASE + i * 8;
-
-                fh[i].data = data;
-                fh[i].pos = 0;
-                wrm(r3, &h, 4);
-                ret(1);
-                return;
-            }
-        }
-        if (data) {
-            g_bytes_unref(data);    /* out of handles: let the firmware fail */
-        }
-        return;
-    }
-    if (r1 >= HBASE && r1 < HBASE + NH * 8 && !(r1 & 7)) {
-        s = (r1 - HBASE) / 8;
-    }
-    if (s < 0 || !fh[s].data) {
-        return;
-    }
-    gsize n;
-    const uint8_t *p = g_bytes_get_data(fh[s].data, &n);
-
-    switch (fn) {
-    case CLOSE:
-        g_bytes_unref(fh[s].data);
-        fh[s].data = NULL;
-        ret(1);
-        break;
-    case READ: {
-        uint32_t len = fh[s].pos < n ? MIN(r3, n - fh[s].pos) : 0;
-
-        if (len) {
-            wrm(r2, p + fh[s].pos, len);
-        }
-        fh[s].pos += len;
-        ret(len == r3);
-        break;
-    }
-    case SEEK:
-        fh[s].pos = (r3 == 1 ? fh[s].pos : r3 == 2 ? n : 0) + (int32_t)r2;
-        ret(1);
-        break;
-    case GSIZE: {
-        uint32_t sz = n;
-
-        wrm(r2, &sz, 4);
-        ret(1);
-        break;
-    }
-    }
 }
 
 /*
@@ -674,11 +550,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                                            int argc, char **argv)
 {
     for (int i = 0; i < argc; i++) {
-        if (g_str_has_prefix(argv[i], "dir=")) {
-            dir = argv[i] + 4;
-        } else if (g_str_has_prefix(argv[i], "drives=")) {
-            drives = argv[i] + 7;
-        } else if (!strcmp(argv[i], "sric=0")) {
+        if (!strcmp(argv[i], "sric=0")) {
             sric = false;
         } else if (!strcmp(argv[i], "markers=0")) {
             markers = false;
