@@ -572,6 +572,17 @@ static void pentax_set_keys_log(Object *obj, const char *v, Error **errp)
     pentax_keys_log_path = *v ? g_strdup(v) : NULL;
 }
 
+static char *pentax_get_stop_on(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_stop_on ? pentax_stop_on : "");
+}
+
+static void pentax_set_stop_on(Object *obj, const char *v, Error **errp)
+{
+    g_free(pentax_stop_on);
+    pentax_stop_on = *v ? g_strdup(v) : NULL;
+}
+
 static void pentax_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -661,11 +672,18 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "keys",
         "key script on the virtual clock: lines \"MS KEY [down|up]\", MS "
         "virtual ms from power-on, KEY a QKeyCode name (no down/up: held "
-        "100 ms); with -icount sleep=off a run with keys replays exactly");
+        "100 ms), \"MS quit [STATUS]\" and \"wait MS TEXT\" (wait at most "
+        "MS for a console line holding TEXT; later MS count from it); with "
+        "-icount sleep=off a run with keys replays exactly");
     object_class_property_add_str(oc, "keys-log", pentax_get_keys_log,
                                   pentax_set_keys_log);
     object_class_property_set_description(oc, "keys-log",
         "file receiving every key the board gets, in the keys format");
+    object_class_property_add_str(oc, "stop-on", pentax_get_stop_on,
+                                  pentax_set_stop_on);
+    object_class_property_set_description(oc, "stop-on",
+        "end the run (exit status 0) on a console line holding TEXT; "
+        "several as TEXT;TEXT");
 }
 
 /* The abstract parent of every body's machine type (k1ii.c, kp.c). */

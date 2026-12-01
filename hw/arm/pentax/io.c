@@ -7,7 +7,9 @@
 #include "qemu/osdep.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/cpu.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
+#include "system/runstate.h"
 #include "qemu/timer.h"
 #include "qapi/util.h"
 #include "ui/input.h"
@@ -1066,50 +1068,140 @@ void pentax_io_init(void)
 
 /*
  * keys=FILE: key events on the virtual clock, so a run with keys is as
- * deterministic as the clock (icount with sleep=off: exactly). Lines are
- * "MS KEY [down|up]", MS virtual milliseconds from power-on, KEY a QKeyCode
- * name (as QMP send-key); without down/up the key is held 100 ms. keys-log
- * writes every key the board gets (window, QMP, this script) in the same
- * format, so a live run's log replays it.
+ * deterministic as the clock (icount with sleep=off: exactly). Lines:
+ *   MS KEY [down|up]  KEY a QKeyCode name (as QMP send-key); without
+ *                     down/up the key is held 100 ms
+ *   MS quit [STATUS]  end the run (QEMU exits with STATUS, default 0)
+ *   wait MS TEXT      wait, at most MS, for a console line holding TEXT
+ * MS is virtual milliseconds from power-on, or after a wait from the moment
+ * its line came (a leading '+' reads well there). A wait starts once every
+ * line before it has fired; on its timeout the run ends with status 3.
+ * keys-log writes every key the board gets (window, QMP, this script) in
+ * the same format, plus "# MS wait TEXT" comments, so a live run's log
+ * replays it. stop-on=TEXT[;TEXT...] ends the run on a console line
+ * holding any TEXT. Both only watch the console (UART ch5) host-side.
  */
+#define PK_QUIT (-1)
+#define PK_WAIT (-2)
+
 typedef struct {
-    int64_t ns;
-    int seq, q;
-    bool down;
+    int64_t ns;                 /* from the segment's start; wait: timeout */
+    int seg, seq, q, line;      /* q: QKeyCode, PK_QUIT or PK_WAIT */
+    int down;                   /* key: down; quit: status */
+    char *text;                 /* wait */
 } PentaxKeyEv;
 
-char *pentax_keys_path, *pentax_keys_log_path;
+char *pentax_keys_path, *pentax_keys_log_path, *pentax_stop_on;
 static GArray *pentax_ks;
 static guint pentax_ks_next;
 static QEMUTimer *pentax_ks_t;
+static int64_t pentax_ks_base;          /* the segment's start */
+static PentaxKeyEv *pentax_ks_wait;     /* waiting on its text */
+static char **pentax_stop_texts;           /* stop-on, split */
 
 static gint pentax_ks_cmp(gconstpointer a, gconstpointer b)
 {
     const PentaxKeyEv *x = a, *y = b;
 
-    return x->ns != y->ns ? (x->ns < y->ns ? -1 : 1) : x->seq - y->seq;
+    return x->seg != y->seg ? x->seg - y->seg :
+           x->q == PK_WAIT ? 1 : y->q == PK_WAIT ? -1 :     /* ends its seg */
+           x->ns != y->ns ? (x->ns < y->ns ? -1 : 1) : x->seq - y->seq;
 }
 
-static void pentax_ks_add(int64_t ns, int q, bool down)
+static void pentax_ks_add(int seg, int64_t ns, int q, int down)
 {
-    PentaxKeyEv e = { ns, pentax_ks->len, q, down };
+    PentaxKeyEv e = { ns, seg, pentax_ks->len, q, 0, down, NULL };
 
     g_array_append_val(pentax_ks, e);
+}
+
+static void pentax_quit(int status)
+{
+    if (pentax_keys_log) {
+        fprintf(pentax_keys_log, "%.6f quit %d\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6, status);
+        fflush(pentax_keys_log);
+    }
+    pentax_ks_next = pentax_ks ? pentax_ks->len : 0;
+    pentax_ks_wait = NULL;
+    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_UI, status);
 }
 
 static void pentax_ks_fire(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    PentaxKeyEv *e = &g_array_index(pentax_ks, PentaxKeyEv, 0);
 
-    while (pentax_ks_next < pentax_ks->len && e[pentax_ks_next].ns <= now) {
-        qemu_input_event_send_key_qcode(NULL, e[pentax_ks_next].q,
-                                        e[pentax_ks_next].down);
+    while (pentax_ks_next < pentax_ks->len) {
+        PentaxKeyEv *e = &g_array_index(pentax_ks, PentaxKeyEv,
+                                        pentax_ks_next);
+
+        if (e->q == PK_WAIT) {
+            if (!pentax_ks_wait) {
+                pentax_ks_wait = e;
+                timer_mod(pentax_ks_t, now + e->ns);
+            } else {
+                error_report("pentax: keys: %s:%d: no \"%s\" in %g ms",
+                             pentax_keys_path, e->line, e->text, e->ns / 1e6);
+                pentax_quit(3);
+            }
+            return;
+        }
+        if (pentax_ks_base + e->ns > now) {
+            timer_mod(pentax_ks_t, pentax_ks_base + e->ns);
+            return;
+        }
         pentax_ks_next++;
+        if (e->q == PK_QUIT) {
+            pentax_quit(e->down);
+            return;
+        }
+        qemu_input_event_send_key_qcode(NULL, e->q, e->down);
     }
-    if (pentax_ks_next < pentax_ks->len) {
-        timer_mod(pentax_ks_t, e[pentax_ks_next].ns);
+}
+
+/* Each console (UART ch5) byte the firmware writes; matches whole lines. */
+void pentax_console_byte(uint8_t b)
+{
+    static char line[1024];
+    static unsigned n;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    char **t;
+
+    if (b != '\n' && b != '\r') {
+        if (n < sizeof(line) - 1) {
+            line[n++] = b ? b : ' ';
+        }
+        return;
     }
+    line[n] = 0;
+    n = 0;
+    if (pentax_ks_wait && strstr(line, pentax_ks_wait->text)) {
+        if (pentax_keys_log) {
+            fprintf(pentax_keys_log, "# %.6f wait %s\n", now / 1e6,
+                    pentax_ks_wait->text);
+            fflush(pentax_keys_log);
+        }
+        pentax_ks_wait = NULL;
+        pentax_ks_next++;
+        pentax_ks_base = now;
+        timer_mod(pentax_ks_t, now);    /* not from inside the UART write */
+    }
+    for (t = pentax_stop_texts; t && *t; t++) {
+        if (**t && strstr(line, *t)) {
+            info_report("pentax: stop-on \"%s\" at %.3f ms", *t, now / 1e6);
+            pentax_quit(0);
+            g_strfreev(pentax_stop_texts);
+            pentax_stop_texts = NULL;
+            break;
+        }
+    }
+}
+
+static G_NORETURN void pentax_ks_bad(const char *path, int line)
+{
+    error_report("pentax: keys: %s:%d: want MS KEY [down|up], MS quit "
+                 "[STATUS] or wait MS TEXT", path, line);
+    exit(1);
 }
 
 static void pentax_ks_load(const char *path)
@@ -1117,7 +1209,7 @@ static void pentax_ks_load(const char *path)
     g_autofree char *buf = NULL;
     g_auto(GStrv) lines = NULL;
     GError *err = NULL;
-    int i;
+    int i, seg = 0;
 
     if (!g_file_get_contents(path, &buf, NULL, &err)) {
         error_report("pentax: keys: %s", err->message);
@@ -1126,33 +1218,50 @@ static void pentax_ks_load(const char *path)
     pentax_ks = g_array_new(false, false, sizeof(PentaxKeyEv));
     lines = g_strsplit(buf, "\n", 0);
     for (i = 0; lines[i]; i++) {
-        char key[32], dir[8] = "";
+        char key[32], dir[8] = "", *l = g_strstrip(lines[i]);
         double ms;
-        int n = sscanf(lines[i], "%lf %31s %7s", &ms, key, dir), q;
+        int n, q, end = 0;
 
-        if (n <= 0 || lines[i][strspn(lines[i], " \t\r")] == '#') {
+        if (!*l || *l == '#') {
+            continue;
+        }
+        if (g_str_has_prefix(l, "wait") && g_ascii_isspace(l[4])) {
+            PentaxKeyEv e = { 0, seg++, pentax_ks->len, PK_WAIT, i + 1 };
+
+            if (sscanf(l + 4, "%lf %n", &ms, &end) != 1 || !end ||
+                !(ms >= 0) || !l[4 + end]) {
+                pentax_ks_bad(path, i + 1);
+            }
+            e.ns = ms * 1e6;
+            e.text = g_strdup(l + 4 + end);
+            g_array_append_val(pentax_ks, e);
+            continue;
+        }
+        n = sscanf(l, "%lf %31s %7s", &ms, key, dir);
+        if (n >= 2 && !strcmp(key, "quit")) {
+            int st = 0;
+
+            if (!(ms >= 0) || (n == 3 && qemu_strtoi(dir, NULL, 10, &st))) {
+                pentax_ks_bad(path, i + 1);
+            }
+            pentax_ks_add(seg, ms * 1e6, PK_QUIT, st);
             continue;
         }
         q = n >= 2 ? qapi_enum_parse(&QKeyCode_lookup, key, -1, NULL) : -1;
         if (q < 0 || !(ms >= 0) ||
             (n == 3 && strcmp(dir, "down") && strcmp(dir, "up"))) {
-            error_report("pentax: keys: %s:%d: want MS KEY [down|up]",
-                         path, i + 1);
-            exit(1);
+            pentax_ks_bad(path, i + 1);
         }
         if (n == 3) {
-            pentax_ks_add(ms * 1e6, q, !strcmp(dir, "down"));
+            pentax_ks_add(seg, ms * 1e6, q, !strcmp(dir, "down"));
         } else {
-            pentax_ks_add(ms * 1e6, q, true);
-            pentax_ks_add((ms + 100) * 1e6, q, false);
+            pentax_ks_add(seg, ms * 1e6, q, true);
+            pentax_ks_add(seg, (ms + 100) * 1e6, q, false);
         }
     }
     g_array_sort(pentax_ks, pentax_ks_cmp);
-    if (pentax_ks->len) {
-        pentax_ks_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_ks_fire, NULL);
-        timer_mod(pentax_ks_t,
-                  g_array_index(pentax_ks, PentaxKeyEv, 0).ns);
-    }
+    pentax_ks_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_ks_fire, NULL);
+    timer_mod(pentax_ks_t, 0);
 }
 
 void pentax_kbd_init(void)
@@ -1168,6 +1277,9 @@ void pentax_kbd_init(void)
     pentax_kq_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_kq_pump, NULL);
     if (pentax_keys_path) {
         pentax_ks_load(pentax_keys_path);
+    }
+    if (pentax_stop_on) {
+        pentax_stop_texts = g_strsplit(pentax_stop_on, ";", 0);
     }
     qemu_input_handler_activate(qemu_input_handler_register(NULL,
                                                             &pentax_kbd));

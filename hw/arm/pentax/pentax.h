@@ -179,7 +179,8 @@ extern int pentax_ev_q12;
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
 extern uint32_t pentax_sraw_black;
 extern char *pentax_sraw_path, *pentax_nand_path;
-extern char *pentax_keys_path, *pentax_keys_log_path;   /* io.c */
+/* io.c */
+extern char *pentax_keys_path, *pentax_keys_log_path, *pentax_stop_on;
 /* scene-faces: x, y, w, h in 0..1 of the raw's picture area */
 #define PENTAX_MAX_FACES 8
 extern float pentax_faces[PENTAX_MAX_FACES][4];
@@ -191,6 +192,7 @@ void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
 void pentax_soc_init(void);
 
 /* io.c: sub-MCU, EXIU, GPIO inputs, DPU expander, keyboard */
+void pentax_console_byte(uint8_t b);   /* keys= wait, stop-on */
 extern uint8_t pentax_mcu_sw[5];
 extern uint8_t pentax_board_id;
 uint32_t pentax_io_rd(PentaxWin *w, hwaddr pa, unsigned size, uint32_t val);

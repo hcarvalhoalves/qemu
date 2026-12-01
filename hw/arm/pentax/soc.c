@@ -377,6 +377,9 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
         case 3:
             break;              /* REC (bit7) clears errors; none modelled */
         case 4:
+            if (u == &pentax_uart[5]) {
+                pentax_console_byte(b);
+            }
             if (u->chr) {
                 qemu_chr_fe_write_all(u->chr, &b, 1);
             }
