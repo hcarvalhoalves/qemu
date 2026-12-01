@@ -173,7 +173,7 @@ static const PentaxBody kp_body = {
      */
     .aewd_k = 8.5,
     .raw_w = 6112, .raw_h = 4060,
-    .fd_stages = 0x40DD6C44,
+    .fd_stages = { 0x40DD6C44, 0x40DE2894 },
     /*
      * KP A converts the same channel with fixed-point arithmetic
      * (FUN_400422F0, its ThermistorAdService); 423 = 25 C (585 gave 41 C

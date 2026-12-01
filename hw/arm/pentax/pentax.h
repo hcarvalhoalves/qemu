@@ -133,7 +133,7 @@ typedef struct PentaxBody {
     bool af_ppu;                        /* AF lines read from the PPU */
     double aewd_k;                      /* its scale, a calibration knob */
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
-    uint32_t fd_stages;     /* AHFD frontal classifier's stage list (ROM) */
+    uint32_t fd_stages[2];  /* AHFD stage lists (ROM): frontal, yaw 45 */
     uint16_t thermistor;    /* ADC unit 0 ch 3 (0x2C01001C): 25 C */
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
     PentaxCis cis;

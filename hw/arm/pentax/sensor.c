@@ -1730,11 +1730,12 @@ static uint32_t pentax_ahip_yw, pentax_ahip_yh;
 float pentax_faces[PENTAX_MAX_FACES][4];
 int pentax_nfaces;
 
-/* a candidate list entry: score, pose 0 (upright, frontal), scale, centre */
-static void pentax_ahip_put(uint32_t score, int k, uint32_t cx, uint32_t cy)
+/* a candidate list entry: score, pose (0 upright, frontal), scale, centre */
+static void pentax_ahip_put(uint32_t score, int pose, int k, uint32_t cx,
+                            uint32_t cy)
 {
     uint32_t e[2] = {
-        cpu_to_le32(MIN(MAX(score, 1), 0xFFFFF)),
+        cpu_to_le32(MIN(MAX(score, 1), 0xFFFFF) | pose << 24),
         cpu_to_le32(k | MIN(cx, 1023) << 8 | MIN(cy, 1023) << 20),
     };
 
@@ -1761,8 +1762,9 @@ static uint32_t pentax_ahip_step(int k)
  * the weak functions: 9-13 two- and three-rectangle and checkerboard
  * features, 17 and 18 two rectangles, 19-22 four.
  * ponytail: stage 0 only (the 60 MCT weaks of stage 1 and the brightness
- * LUT are left to the library's own check), upright and frontal only, the
- * whole frame (not the +0x1C-0x30 windows), a stride of 1/16 of the side
+ * LUT are left to the library's own check), five poses (upright frontal,
+ * roll +-30, yaw +-45; not roll 60-180 nor yaw 90), the whole frame
+ * (not the +0x1C-0x30 windows), a stride of 1/16 of the side
  * (at least 2, its phase alternating per search), at most 256 windows
  * passing and 32 candidates, at most PENTAX_FD_NS steps (the firmware
  * programs 23, about 10 ms of host time per search at 320 x 208; the cost
@@ -1824,7 +1826,7 @@ typedef struct {
 
 typedef struct {
     int32_t score;
-    int k, x, y, side;
+    int k, x, y, side, pose;
 } PentaxFdCand;
 
 static int pentax_fd_cmp(const void *a, const void *b)
@@ -1836,24 +1838,16 @@ static int pentax_fd_cmp(const void *a, const void *b)
 #define PENTAX_FD_NC 256
 #define PENTAX_FD_NS 32
 
-static void pentax_ahip_detect(uint32_t nsteps)
+/* a stage list {weaks, count, stride}: its Haar weaks, 0 if not one */
+static int pentax_fd_load(uint32_t addr, PentaxFdWeak *wk)
 {
-    uint32_t w = pentax_ahip_yw, h = pentax_ahip_yh, sl[3], x, y;
-    g_autofree PentaxFdWeak *wk = g_new(PentaxFdWeak, PENTAX_FD_NW);
-    g_autofree int64_t *ii = g_new0(int64_t, (w + 1) * (h + 1) * 2);
-    int64_t *i2 = ii + (w + 1) * (h + 1);
-    static PentaxFdCand c[PENTAX_FD_NC];
-    static unsigned phase;
-    int nc = 0, i, j, k, nw;
+    uint32_t sl[3];
+    int i, j, nw;
 
-    if (!w || !pentax_body->fd_stages) {
-        return;
-    }
-    /* the stage list {weaks, count, stride}, the weaks and their votes */
-    PENTAX_RD(pentax_body->fd_stages, sl, sizeof(sl));
+    PENTAX_RD(addr, sl, sizeof(sl));
     nw = le32_to_cpu(sl[1]);
-    if (nw < 1 || nw > PENTAX_FD_NW || le32_to_cpu(sl[2]) != 16) {
-        return;
+    if (!addr || nw < 1 || nw > PENTAX_FD_NW || le32_to_cpu(sl[2]) != 16) {
+        return 0;
     }
     for (i = 0; i < nw; i++) {
         uint8_t r[16];
@@ -1869,16 +1863,37 @@ static void pentax_ahip_detect(uint32_t nsteps)
         wk[i].sh = MIN(r[9], 31);
         vp = ldl_le_p(r + 12);
         if (wk[i].t < 9 || (wk[i].t > 13 && wk[i].t < 17) || wk[i].t > 22) {
-            return;                                 /* not a Haar stage */
+            return 0;                               /* not a Haar stage */
         }
         PENTAX_RD(vp, wk[i].votes, sizeof(wk[i].votes));
         for (j = 0; j < 64; j++) {
             wk[i].votes[j] = le16_to_cpu(wk[i].votes[j]);
         }
     }
+    return nw;
+}
+
+/*
+ * One pass of a stage over img (w x h, the captured Y turned by roll
+ * degrees about its centre, mirrored first if mir); the windows that pass
+ * go to c[] with the pose, their centres turned back into the captured
+ * frame (the library turns a track's square by its roll the same way,
+ * FUN_4059840C: source = centre + R(roll) (u, v), y down).
+ */
+static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
+                           const PentaxFdWeak *wk, int nw, uint32_t nsteps,
+                           int o2, int pose, double roll, bool mir,
+                           PentaxFdCand *c, int *nc)
+{
+    g_autofree int64_t *ii = g_new0(int64_t, (w + 1) * (h + 1) * 2);
+    int64_t *i2 = ii + (w + 1) * (h + 1);
+    double cs = cos(roll * M_PI / 180), sn = sin(roll * M_PI / 180);
+    uint32_t x, y;
+    int i, j, k;
+
     for (y = 0; y < h; y++) {                       /* integral images */
         for (x = 0; x < w; x++) {
-            int64_t p = pentax_ahip_y[y * w + x], o = (y + 1) * (w + 1) + x + 1;
+            int64_t p = img[y * w + x], o = (y + 1) * (w + 1) + x + 1;
 
             ii[o] = p + ii[o - 1] + ii[o - w - 1] - ii[o - w - 2];
             i2[o] = p * p + i2[o - 1] + i2[o - w - 1] - i2[o - w - 2];
@@ -1886,7 +1901,7 @@ static void pentax_ahip_detect(uint32_t nsteps)
     }
     for (k = 0; k < MIN(nsteps, PENTAX_FD_NS); k++) {
         int64_t st = pentax_ahip_step(k), side = 1 + st * 21 / 1024;
-        int d = MAX(2, side / 16), o = phase & 1 ? d / 2 : 0;
+        int d = MAX(2, side / 16), o = o2 ? d / 2 : 0;
         int off[PENTAX_FD_NW][16];
         int8_t cf[PENTAX_FD_NW][16];
 
@@ -1919,25 +1934,87 @@ static void pentax_ahip_detect(uint32_t nsteps)
                 int64_t s2 = b2[e] - b2[side] - b2[e - side] + b2[0];
                 double sd = sqrt(MAX(s2 * n - s1 * s1, 0)) / n;
                 int64_t n9 = 484 / MAX(sd, 1), sum = 0;
+                double u, v;
+                int cx, cy;
 
                 for (i = 0; sd >= 4 && i < nw; i++) {
-                    int64_t v = 0;
+                    int64_t fv = 0;
 
                     for (j = 0; j < 16 && cf[i][j]; j++) {
-                        v += cf[i][j] * b[off[i][j]];
+                        fv += cf[i][j] * b[off[i][j]];
                     }
-                    v = (v * 1048576 / (st * st) * n9) >> wk[i].sh;
-                    sum += wk[i].votes[MIN(MAX((v >> 5) + 32, 0), 63)];
+                    fv = (fv * 1048576 / (st * st) * n9) >> wk[i].sh;
+                    sum += wk[i].votes[MIN(MAX((fv >> 5) + 32, 0), 63)];
                     if (sum < wk[i].thr) {
                         break;
                     }
                 }
-                if (sd >= 4 && i == nw && nc < PENTAX_FD_NC) {
-                    c[nc++] = (PentaxFdCand){ sum, k, x + side / 2,
-                                              y + side / 2, side };
+                if (sd < 4 || i < nw || *nc >= PENTAX_FD_NC) {
+                    continue;
                 }
+                u = x + side / 2 - w / 2.0;
+                v = y + side / 2 - h / 2.0;
+                cx = lround(w / 2.0 + u * cs - v * sn);
+                cy = lround(h / 2.0 + u * sn + v * cs);
+                if (mir) {
+                    cx = w - cx;
+                }
+                if (cx < side / 2 || cy < side / 2 || cx + side / 2 > w ||
+                    cy + side / 2 > h) {
+                    continue;               /* the library drops it */
+                }
+                c[(*nc)++] = (PentaxFdCand){ sum, k, cx, cy, side, pose };
             }
         }
+    }
+}
+
+/*
+ * Every search: the frontal stage upright (pose 0); and one more pose in
+ * turn, from the pose table 0x40D21A8C: roll +30 (index 9) and -30 (8),
+ * the yaw 45 classifier (FUN_40598288: +45 (16) as stored, -45 (17) with
+ * its weaks mirrored, so here on the mirrored Y).
+ * ponytail: one extra pose per search (2x the frontal pass's cost, about
+ * 20 ms of host time), so a tilted or turned face gets a candidate every
+ * fourth search; all five per search if the library's tracks need more.
+ */
+static void pentax_ahip_detect(uint32_t nsteps)
+{
+    static const struct { int pose, cls; double roll; bool mir; } ps[4] = {
+        { 9, 0, 30, false }, { 8, 0, -30, false },
+        { 16, 1, 0, false }, { 17, 1, 0, true },
+    };
+    uint32_t w = pentax_ahip_yw, h = pentax_ahip_yh, x, y;
+    g_autofree PentaxFdWeak *wk = g_new(PentaxFdWeak, PENTAX_FD_NW);
+    g_autofree uint8_t *t = g_malloc(w * h + 1);
+    static PentaxFdCand c[PENTAX_FD_NC];
+    static unsigned phase;
+    int nc = 0, i, j, nw, e = phase & 3;
+    double cs = cos(ps[e].roll * M_PI / 180), sn = sin(ps[e].roll * M_PI / 180);
+
+    nw = w ? pentax_fd_load(pentax_body->fd_stages[0], wk) : 0;
+    if (!nw) {
+        return;
+    }
+    pentax_fd_scan(pentax_ahip_y, w, h, wk, nw, nsteps, phase & 1, 0, 0,
+                   false, c, &nc);
+    for (y = 0; y < h; y++) {           /* the Y as the extra pose sees it */
+        for (x = 0; x < w; x++) {
+            double u = x - w / 2.0, v = y - h / 2.0;
+            long sx = lround(w / 2.0 + u * cs - v * sn);
+            long sy = lround(h / 2.0 + u * sn + v * cs);
+
+            if (ps[e].mir) {
+                sx = w - 1 - x;
+            }
+            t[y * w + x] = sx < 0 || sy < 0 || sx >= w || sy >= h ? 0x80 :
+                           pentax_ahip_y[sy * w + sx];
+        }
+    }
+    nw = pentax_fd_load(pentax_body->fd_stages[ps[e].cls], wk);
+    if (nw) {
+        pentax_fd_scan(t, w, h, wk, nw, nsteps, phase >> 2 & 1, ps[e].pose,
+                       ps[e].roll, ps[e].mir, c, &nc);
     }
     phase++;
     /* best first, one per face: the library clusters overlapping ones */
@@ -1956,7 +2033,7 @@ static void pentax_ahip_detect(uint32_t nsteps)
             }
         }
         if (c[i].side) {
-            pentax_ahip_put(c[i].score, c[i].k, c[i].x, c[i].y);
+            pentax_ahip_put(c[i].score, c[i].pose, c[i].k, c[i].x, c[i].y);
         }
     }
 }
@@ -1987,7 +2064,7 @@ static void pentax_ahip_search(void)
                 best = k;
             }
         }
-        pentax_ahip_put(0x80000, best, (f[0] + f[2] / 2) * w,
+        pentax_ahip_put(0x80000, 0, best, (f[0] + f[2] / 2) * w,
                         (f[1] + f[3] / 2) * h);
     }
 }

@@ -110,7 +110,7 @@ static const PentaxBody k1ii_body = {
     /* the viewfinder AE sensor's AFE takes the SPI unit (sensor.c) */
     .ae_afe_spi = true,
     .raw_w = 7392, .raw_h = 4950,
-    .fd_stages = 0x40D56740,
+    .fd_stages = { 0x40D56740, 0x40D62390 },
     /*
      * A's ThermistorAdService (FUN_400229CC: 8 conversions of ADC unit 0
      * ch 3) turns it into 8 x kelvin (FUN_40022C8C: B 4034, R/R0 = 0.75 x
