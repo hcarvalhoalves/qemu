@@ -71,9 +71,10 @@ static const PentaxPpuReply k1ii_ppu[] = {
  * Readout modes (the sensor wrapper's table, one {HMAX, VMAX} record per
  * mode, FUN_40469a80): LV is mode 11 (640, 1404), LV zoom mode 5 (640,
  * 2808, twice the frame); the firmware writes CIS register 0 = 0x84 for
- * LV and 0x64 for zoom x2 / x4 (FACT, traces). x8-x16 write 0x44 (reg 1
- * = 1, a 1:1 band, sensor.c): its timing is not measured, so its
- * exposure takes LV's.
+ * LV and 0x64 for zoom x2 / x4 (FACT, traces). Movie LV (1080 30p) is
+ * mode 5 and 0x64 too (FACT, the table's current mode in RAM). x8-x16
+ * write 0x44 (reg 1 = 1, a 1:1 band, sensor.c): its timing is not
+ * measured, so its exposure takes LV's.
  */
 static const PentaxCisMode k1ii_cis_modes[] = {
     { 0x64, 2808, 11881 },
@@ -102,7 +103,7 @@ static const PentaxBody k1ii_body = {
      * G = 4095 / (4095 - code) (FUN_405042b0; ISO 400 still = 0xBFF).
      * LV VMAX 1404 = FT 16680 us / LT 11881 ns, the sensor wrapper's
      * getters (vtable 0x40DD30E0 +0x1C/+0x20). FACT from traces (expo/exp);
-     * the default LV mode only (zoom and movie modes not measured).
+     * other modes: k1ii_cis_modes.
      */
     .cis = { PENTAX_CIS_GPIO, 0xD000203C, 0xD0002028, 7, 2, 3, 0x02, 1,
              { 6, 7, 6 }, { 2, 3, 4 }, { 0x22, 0x23, 4 }, 1, 1, 1404, 11881,

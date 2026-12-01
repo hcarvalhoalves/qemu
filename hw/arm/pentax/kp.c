@@ -108,6 +108,7 @@ static const PentaxPpuReply kp_ppu[] = {
  * LV mode 10 (758, 1586); zoom x2 / x4 mode 12 (758, 3174); x8 / x16
  * mode 13 (1620, 1482: a band of full-resolution lines), LT = HMAX x LV's
  * 10511 / 758 ns. The firmware writes CIS register 0 = 0x24, 0x1C, 0x0C.
+ * Movie LV (1080 30p) is mode 6 (758, 3174) with 0x1C, zoom's timing.
  */
 static const PentaxCisMode kp_cis_modes[] = {
     { 0x1C, 3174, 10511 }, { 0x0C, 1482, 22464 },

@@ -177,10 +177,15 @@ static void pentax_nr_done(void *opaque)
  *    is mechanical (k1hle on the K-1 II; skipped with board ID 0 on the KP)
  *    and SHR is at its minimum, so Tv reaches no modelled bus, and no lens
  *    is modelled.
+ *  latch: LV takes the sensor's registers (SHR, SVR, analog gain, mode)
+ *    as latched at the VD before the last one, so a value written after a
+ *    frame end shows one picture later than at once (INF: the real part
+ *    latches 1-2 frames late). The AE settles as fast, then steps SHR
+ *    by 1-2 lines (0.1-0.3%) every few frames. The PRO gains and stills
+ *    take the registers as written.
  * ponytail: the lens is where the firmware believes, at once; one gain for
  * all four CFA sites (the firmware writes them equal); the PPU's below-1x
- * gain (register 0x9A) and the sensor's latch delay (1-2 frames on the real
- * part, INF) are not modelled: a new value applies to the next picture.
+ * gain (register 0x9A) is not modelled.
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
 static uint32_t pentax_mech[3];         /* the mechanism mock, see below */
@@ -200,6 +205,8 @@ static void pentax_sraw_ref(uint32_t *t_us, uint32_t *f_c)
 }
 
 static uint8_t pentax_cis_reg[0x1000];
+static uint8_t pentax_cis_lat[2][0x1000];   /* at the last VD, the one before */
+static bool pentax_cis_latched;
 static uint8_t pentax_cis_buf[8];
 static unsigned pentax_cis_bits;
 static bool pentax_cis_ce = true, pentax_cis_clk;
@@ -214,6 +221,9 @@ static void pentax_cis_frame(const uint8_t *b, unsigned n)
     }
     r = c->abytes == 2 ? b[1] << 8 | b[2] : b[1];
     if (r < sizeof(pentax_cis_reg)) {
+        if (r == c->mode_reg && pentax_cis_reg[r] != b[n - 1]) {
+            qemu_log("pentax: cis mode %02x\n", b[n - 1]);
+        }
         pentax_cis_reg[r] = b[n - 1];
     }
 }
@@ -253,16 +263,25 @@ static void pentax_cis_wr(hwaddr pa, uint64_t val)
     }
 }
 
-static unsigned pentax_cis_field(const PentaxCisField *f)
+static unsigned pentax_cis_field(const uint8_t *reg, const PentaxCisField *f)
 {
-    return pentax_cis_reg[f->lo] |
-           (pentax_cis_reg[f->hi] & ((1u << f->hbits) - 1)) << 8;
+    return reg[f->lo] | (reg[f->hi] & ((1u << f->hbits) - 1)) << 8;
 }
 
-/* analog x digital gain the sensor and PRO apply now */
-static double pentax_cis_gain(void)
+/* the VD: the sensor latches its registers (LV uses them a frame later) */
+static void pentax_cis_vd(void)
 {
-    double g = 4095.0 / (4095 - MIN(pentax_cis_field(&pentax_body->cis.gain),
+    memcpy(pentax_cis_lat[1], pentax_cis_latched ? pentax_cis_lat[0] :
+           pentax_cis_reg, sizeof(pentax_cis_reg));
+    memcpy(pentax_cis_lat[0], pentax_cis_reg, sizeof(pentax_cis_reg));
+    pentax_cis_latched = true;
+}
+
+/* analog gain in the registers reg x the digital gain PRO applies now */
+static double pentax_cis_gain(const uint8_t *reg)
+{
+    double g = 4095.0 / (4095 - MIN(pentax_cis_field(reg,
+                                                     &pentax_body->cis.gain),
                                     4094));
 
     return g * (PENTAX_W20(0x20041308) & 0xFFFF ?: 0x100) / 256 *
@@ -277,7 +296,10 @@ static double pentax_lv_k(void)
     static uint32_t lf;
     const PentaxCis *c = &pentax_body->cis;
     int64_t vmax = c->vmax, l;
-    double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain(), lt = c->lt_ns;
+    const uint8_t *reg = pentax_cis_latched ? pentax_cis_lat[1] :
+                         pentax_cis_reg;
+    double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain(reg);
+    double lt = c->lt_ns;
     uint32_t t_us, f_c;
     unsigned i;
 
@@ -285,13 +307,13 @@ static double pentax_lv_k(void)
         return k;
     }
     for (i = 0; i < c->nmodes; i++) {               /* zoom: its timing */
-        if (pentax_cis_reg[c->mode_reg] == c->modes[i].val) {
+        if (reg[c->mode_reg] == c->modes[i].val) {
             vmax = c->modes[i].vmax;
             lt = c->modes[i].lt_ns;
         }
     }
-    l = pentax_cis_field(&c->svr) * vmax + vmax -
-        ((int64_t)pentax_cis_field(&c->shr) * c->shr_mul - c->shr_sub);
+    l = pentax_cis_field(reg, &c->svr) * vmax + vmax -
+        ((int64_t)pentax_cis_field(reg, &c->shr) * c->shr_mul - c->shr_sub);
     l = MAX(l, 1);
     pentax_sraw_ref(&t_us, &f_c);
     k *= l * lt * 1e-3 * g / (t_us * pentax_sraw_iso / 100);
@@ -373,7 +395,7 @@ static const MemoryRegionOps pentax_mech_ops = {
  */
 static double pentax_still_k(void)
 {
-    double e = pentax_ev_q12 / 4096.0 * pentax_cis_gain() /
+    double e = pentax_ev_q12 / 4096.0 * pentax_cis_gain(pentax_cis_reg) /
                (pentax_sraw_iso / 100);
     uint32_t t_us, f_c;
 
@@ -1544,6 +1566,7 @@ static void pentax_vd_tick(void *opaque)
     if (PENTAX_W20(0x2004002C) & 0x1111) {
         if (!pentax_vd_phase) {
             pentax_vd |= 0x1111;
+            pentax_cis_vd();
         } else {
             pentax_iza_lv_frame();
             pentax_afd_frame();
