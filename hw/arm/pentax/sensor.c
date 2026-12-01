@@ -189,7 +189,7 @@ static void pentax_nr_done(void *opaque)
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
 uint32_t pentax_sraw_black = 64;        /* the file's black (DNG BlackLevel) */
-static uint32_t pentax_mech[4];         /* the mechanism mock, see below */
+static uint32_t pentax_mech[3];         /* the mechanism mock, see below */
 
 /*
  * The raw's T (us) and F (x 100) as the firmware's 1/8-EV codes give them,
@@ -469,9 +469,9 @@ static void pentax_sraw_readout(int n)
     }
     cpu_enable_ticks();
     qemu_log("pentax: sensor-raw readout -> 0x%08x pitch %u %ux%u line %u "
-             "x %.3f black %d (t %u us, F %.2f, ISO %u, gain %.3f)\n", a, p,
+             "x %.3f black %d (t %u us, F %.2f, gain %.3f)\n", a, p,
              w, h, ph, e, bl, pentax_mech[0], pentax_mech[1] / 100.0,
-             pentax_mech[3], pentax_cis_gain(pentax_cis_reg));
+             pentax_cis_gain(pentax_cis_reg));
     pentax_sraw_at = a - ph * w * 2;
 }
 

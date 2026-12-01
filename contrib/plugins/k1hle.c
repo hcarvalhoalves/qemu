@@ -428,9 +428,6 @@ static void hit(unsigned int vcpu, void *ud)
         g_byte_array_append(b, (guint8 *)m, 8);
         qemu_plugin_write_memory_hwaddr(0x1f000000, b);
         m[2] = lrint(100 * exp2(((int)(tv >> 16 & 0xff) - 32) / 8.0));
-        g_byte_array_set_size(b, 0);
-        g_byte_array_append(b, (guint8 *)&m[2], 4);
-        qemu_plugin_write_memory_hwaddr(0x1f00000c, b);
         g_autofree char *s = g_strdup_printf(
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             m[2]);
