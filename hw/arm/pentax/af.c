@@ -339,6 +339,22 @@ static double af_phase(void)
     return AF_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)) + AF_PD_0;
 }
 
+/* one pentax-af line per readout whose lens or subject changed */
+static void af_log_read(double d, int px)
+{
+    static double seen = NAN;
+    static uint32_t seen_focus;
+
+    if (round(af_img) != seen || pentax_af_focus != seen_focus) {
+        qemu_log("pentax-af: %.3f s sensor reads: lens %.0f, subject %u, "
+                 "phase %+.2f blocks (%+.0f px)\n",
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, af_img,
+                 pentax_af_focus, d, d * px);
+        seen = round(af_img);
+        seen_focus = pentax_af_focus;
+    }
+}
+
 static uint16_t af_pixel(int l, uint32_t p)
 {
     static const uint8_t seg[13] = {
@@ -516,22 +532,10 @@ void pentax_af_wr(hwaddr pa)
         W(pa, R(pa) | 0x10);            /* PWM trigger: IRQF (IRS 0) */
     }
     if (af_udc_wr(&af_udc[i], pa & ~3ULL) && !i) {     /* a readout starts */
-        static double seen = NAN;           /* lens, subject last logged */
-        static uint32_t seen_focus;
-        double d;
-
         af_hold = false;
         pentax_af_motor();
         af_img = af_pos;
-        d = af_phase();
-        if (round(af_img) != seen || pentax_af_focus != seen_focus) {
-            qemu_log("pentax-af: %.3f s sensor reads: lens %.0f, subject %u, "
-                     "phase %+.2f blocks (%+.0f px)\n",
-                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, af_img,
-                     pentax_af_focus, d, d * 18);
-            seen = round(af_img);
-            seen_focus = pentax_af_focus;
-        }
+        af_log_read(af_phase(), 18);
     }
     if (pa == AF_PXCLK + 0xC) {
         af_hold = false;                /* A's handler stopped the clock */
@@ -567,11 +571,64 @@ void pentax_af_wr(hwaddr pa)
  *    bytes from 0x38, 0x510 apart; into 0x0100A000) (FUN_400a22ec).
  * ponytail: the line rises AF_PPU_AD_NS after the start and falls as long
  * again after (on EXIU ch 0x1C as well, which A's INT1 handler FUN_400a20ac
- * follows, re-arming the trigger level for the other edge). The KP's pixel
- * layout (its zone pairs) is not decoded: the lines show the K-1 II's
- * picture (af_pixel), so the KP's defocus is not yet the scene's.
+ * follows, re-arming the trigger level for the other edge).
+ *
+ * The KP's line picture (FACT, KP 1.31 image A): A's buffers mirror the
+ * PPU's (FUN_400a22ec reads each zone to the same offset), so a sample's
+ * PPU address is its buffer index. A's 30 areas (FUN_400a8e14 /
+ * FUN_400a8c20) read AD0 in zones of 648 samples (areas 0-17) and AD1 in
+ * zones of 336 (18-29); a zone's samples are pixel pairs (two sub-lines,
+ * interleaved), an area's image `n` pixels (32, 35 or 42; FUN_4009c2d4)
+ * from a fixed pair offset, its other image a fixed number of pairs on
+ * (FUN_4009c730 picks the zone, FUN_400a8c20 the offsets). Per zone that
+ * gives two images per line type: AD0 type 0 (areas 0-2, 4-6, 8-10, 12-17,
+ * three areas end to end) pairs 61 and 167, 96 pixels; type 1 (areas 3, 7,
+ * 11) 14 and 279, 32; AD1 type 2 (areas 19-28, two areas) 7 and 91, 70;
+ * type 3 (zones 0 and 6, areas 18 and 29) 20 and 106, 42. A reverses the
+ * pixel order of areas 0-17 (FUN_4009c78c, FUN_400a63c4).
+ * ponytail: as on the K-1 II (af_pixel), each pair of images sees one
+ * texture, image 0 shifted by +d/2 and image 1 by -d/2 pixels (-d on AD0,
+ * whose order A reverses), the second sub-line AF_SUBLINE further, each
+ * zone its own stretch; the rest of the zone reads AF_GAP. Calibration
+ * knobs: AF_KP_PD_K, AF_KP_PD_0. Open: a half-press still steps the lens
+ * to a hard stop and never measures a valid defocus (TODO.md, KP AF).
  */
 #define AF_PPU_AD_NS 1000000            /* INF: per line, a calibration knob */
+#define AF_KP_PD_K   0.0027             /* pixels of phase per AF pulse */
+#define AF_KP_PD_0   0.0                /* phase at focus, pixels */
+
+static double af_kp_phase(void)
+{
+    return AF_KP_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)) +
+           AF_KP_PD_0;
+}
+
+/* sample s of AD0 (l = 0) or AD1 (l = 1) */
+static uint16_t af_pixel_kp(int l, uint32_t s)
+{
+    static const uint16_t img[4][3] = {     /* image 0, image 1, pixels */
+        { 61, 167, 96 }, { 14, 279, 32 },   /* AD0: types 0, 1 */
+        { 7, 91, 70 }, { 20, 106, 42 },     /* AD1: types 2, 3 */
+    };
+    uint32_t zs = l ? 336 : 648, z = s / zs, p = s % zs / 2;
+    double d = l ? af_kp_phase() : -af_kp_phase();
+    int t, side, x;
+
+    for (t = 2 * l; t < 2 * l + 2; t++) {
+        if (l && (t == 3) != (z == 0 || z == 6)) {
+            continue;
+        }
+        for (side = 0; side < 2; side++) {
+            x = p - img[t][side];
+            if (x >= 0 && x < img[t][2]) {
+                return 0x200 + af_texture(x + AF_SUBLINE * (s & 1) +
+                                          AF_LINE1 * (t * 8 + z) +
+                                          (side ? -d / 2 : d / 2));
+            }
+        }
+    }
+    return AF_GAP;
+}
 
 static uint8_t af_ppu_hdr[8];
 static unsigned af_ppu_pos;
@@ -637,12 +694,13 @@ uint8_t pentax_afppu_xfer(uint8_t out)
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AF_PPU_AD_NS);
             pentax_af_motor();
             af_img = af_pos;
+            af_log_read(af_kp_phase(), 1);
         }
         return 0;
     }
     if ((a >= 0x110000 && a < 0x112370) || (a >= 0x128000 && a < 0x129260)) {
         int l = a >= 0x128000;
-        uint16_t px = af_pixel(l, (a - (l ? 0x128000 : 0x110000)) / 2);
+        uint16_t px = af_pixel_kp(l, (a - (l ? 0x128000 : 0x110000)) / 2);
 
         v = a & 1 ? px >> 8 : px;
     }
