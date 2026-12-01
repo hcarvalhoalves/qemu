@@ -594,6 +594,16 @@ static void pentax_uart_init(void)
  * FUN_408BCFA8, is one transfer of 0x4380 bytes).
  * ponytail: no microphone, no AudioMacro registers or rate; upgrade with
  * a host audio source if sound in the file matters.
+ * Record runs at half that rate, the board's frame rate: the VD is 67 ms
+ * in every mode (sensor.c), so a 30p movie gets 15 frames a second, and
+ * MovieService frees a record buffer only once the video has caught up
+ * with it (INF: the 1 s StoreUnitData units). At the full rate the free
+ * buffers ran out 2.1 s into a recording, the DMA stopped (FACT, KP and
+ * K-1 II traces), and the stop then never saw the completion it waits
+ * for in state 0xA (FUN_405066d4): StoreImageService timed out 2 s per
+ * unit (`Timeout!! -- Audio Comlete Wait --`, FUN_40374b90 on message
+ * 0x800007). Upgrade: the readout modes' own VD (33.4 ms in movie LV),
+ * then the full rate here.
  */
 #define PENTAX_AUD_BPS 192000
 static QEMUTimer *pentax_aud_t[8];
@@ -659,7 +669,7 @@ static void pentax_aud_wr(hwaddr pa, uint64_t val)
         }
         timer_mod(pentax_aud_t[n], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   muldiv64(pentax_aud_len(c), NANOSECONDS_PER_SECOND,
-                           PENTAX_AUD_BPS));
+                           is & 1 ? PENTAX_AUD_BPS : PENTAX_AUD_BPS / 2));
     } else if ((pa & 0xF) == 4) {
         qemu_set_irq(pentax_irq(0x8F + n), ldl_le_p(c + 4) >> 16 & 7);
     }

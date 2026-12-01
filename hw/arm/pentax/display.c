@@ -426,6 +426,21 @@ static bool pentax_iza_from_yw0(void)
     return false;
 }
 
+/*
+ * A read port's CbCr lines per source line: formats 2 and 5 are 4:2:0
+ * (INF). So is a 4:2:0 JPEG the codec decoded (a movie's PXTH thumbnail,
+ * 640 x 360 JPMODE 0x3A): playback's CbCr resize reads it through a
+ * format 4 port of 360 lines, the same port config as a still's 4:2:2
+ * (FACT, KP mmio log), yet its buffer holds only 184 lines (Cr at Cb +
+ * 320 x 184). ponytail: matched by the decode's CbCr address; the bit
+ * the hardware takes it from is not known.
+ */
+static int pentax_iza_csub(int f, hwaddr cbcr)
+{
+    return f == 2 || f == 5 || (pentax_jpg_c420 && cbcr == pentax_jpg_c420)
+           ? 2 : 1;
+}
+
 static void pentax_iza_run(void)
 {
     uint32_t s0 = PENTAX_IZA(0x220), s1 = PENTAX_IZA(0x260), t[21];
@@ -460,7 +475,8 @@ static void pentax_iza_run(void)
                       m);
         pentax_affine(PENTAX_IZA(0x228), PENTAX_IZA(0x214), w0, h0,
                       PENTAX_IZA(0x268), PENTAX_IZA(0x254), w1, h1, 2,
-                      f == 2 || f == 5 ? 2 : 1, f1 == 2 || f1 == 5 ? 2 : 1, m);
+                      pentax_iza_csub(f, PENTAX_IZA(0x228)),
+                      f1 == 2 || f1 == 5 ? 2 : 1, m);
     } else if (PENTAX_IZA(0x80C + 0x20 * 7)) {                /* resize */
         /* scaler command list: 0x110A0020, x1 << 16 | x0, y1 << 16 | y0 */
         PENTAX_RD(PENTAX_IZA(0x80C + 0x20 * 29), t, sizeof(t));
@@ -470,7 +486,8 @@ static void pentax_iza_run(void)
         int f = PENTAX_IZA(0x200) >> 8 & 0xF, x0 = le32_to_cpu(t[7]) & 0xFFFF;
         int y0 = le32_to_cpu(t[8]) & 0xFFFF, f1 = PENTAX_IZA(0x240) >> 8 & 0xF;
         /* formats 2 and 5 are 4:2:0: half the CbCr lines (INF) */
-        int c0 = f == 2 || f == 5 ? 2 : 1, c1 = f1 == 2 || f1 == 5 ? 2 : 1;
+        int c0 = pentax_iza_csub(f, PENTAX_IZA(0x228));
+        int c1 = f1 == 2 || f1 == 5 ? 2 : 1;
 
         if (f != 4) {                           /* Y, or both */
             pentax_resample(PENTAX_IZA(0x224), PENTAX_IZA(0x210), w0, h0,

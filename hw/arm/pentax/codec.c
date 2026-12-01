@@ -202,6 +202,7 @@ static void pentax_raw_encode(bool lj)
  */
 static uint32_t pentax_jpg_sta;
 static QEMUTimer *pentax_jpg_t;
+hwaddr pentax_jpg_c420;
 
 static void pentax_jpg_update(void)
 {
@@ -228,6 +229,7 @@ static void pentax_jpg_decode(void)
     PentaxJerr e;
     JSAMPARRAY row;
 
+    pentax_jpg_c420 = c420 ? ca : 0;
     PENTAX_RD(PENTAX_W20(0x24138440), in, len);
     d.err = jpeg_std_error(&e.pub);
     e.pub.error_exit = pentax_jpg_error;
@@ -424,7 +426,25 @@ static void pentax_jpg_done(void *opaque)
  * prediction, only the DCs (16 luma, 2 x 4 chroma: 4 x 4 luma pixels,
  * 8 x 8 chroma), CAVLC, QP 24, deblocking off, every frame an IDR.
  * Upgrade: AC coefficients (CodedBlockPatternLuma 15, the nC context).
- * Progressive only; no decode (playback of a movie).
+ * Progressive only.
+ *
+ * Decode (movie playback, PlaybackMovService; FACT, K-1 II decompile and
+ * KP mmio log): the same start-up and requests, after a memory map that
+ * sets the output banks (0xD0014100 base, +0x108 stride, +0x104 luma
+ * size, +0x10C line; 1920 x 1088 4:2:0) but not the encoder input
+ * (0xD00141A0). Its FIFOs are one entry each, a hi/lo word pair (hi 1 =
+ * an entry, 0 = empty): Vcpb DecReq 0x25F8/F9 (ARM, then requests 1 and
+ * 0x2000), Vcpb Free 0x25FA/FB (request 2), Vdpb DecDone 0x25FC/FD
+ * (request 4), Vdpb Free 0x25FE/FF (ARM, request 8, then 0x1000). Info
+ * tables at work: Vcpb (stream in) + 0x40 x index (+0 serial, +4 bit 24
+ * owned, +0xC/+0x10 PTS/DTS, +0x14 address, +0x18 bytes), Vdpb (picture
+ * out) at + 0xC00 + 0x60 x bank (Vdpb_Get FUN_40313dbc: +4 bit 24 valid,
+ * +0 serial, +0x40 the stream's serial, +0xC/+0x10 PTS/DTS, +0x44 bits
+ * 16-31 error).
+ * ponytail: no decoder: each stream request 1 ms after its 0x2000 gives a
+ * mid-grey picture in the next of PENTAX_DPB banks the ARM has freed (a
+ * stall, not an error, if it holds them all). Upgrade: decode the board's
+ * own DC-only streams to show the recorded mosaic.
  */
 #define H264_W(i) (pentax_d0 + 0x18000 + 2 * (i))
 #define H264_QP 24
@@ -433,6 +453,9 @@ static uint32_t pentax_h264_sta;
 static uint8_t pentax_h264_q[3][16], pentax_h264_n[3]; /* req, free, done */
 static uint32_t pentax_h264_wp, pentax_h264_idr;
 static QEMUTimer *pentax_h264_t;
+#define PENTAX_DPB 4
+static bool pentax_h264_dec;                    /* decode memory map */
+static uint32_t pentax_h264_dserial, pentax_h264_dbusy; /* Vdpb banks held */
 
 static void pentax_h264_update(void)
 {
@@ -857,6 +880,48 @@ static size_t pentax_h264_frame(const uint8_t *in, int w, int h, uint8_t *o,
     return n;
 }
 
+/* One-entry decode FIFO (hi/lo words at i, i + 1): hand out the head. */
+static void pentax_h264_put1(int i, uint8_t *b, uint8_t *n, uint32_t sta)
+{
+    stw_le_p(H264_W(i), *n ? 1 : 0);
+    stw_le_p(H264_W(i + 1), *n ? b[0] : 0);
+    if (*n && --*n) {
+        memmove(b, b + 1, *n);
+        pentax_h264_sta |= sta;
+    }
+}
+
+static void pentax_h264_decode(void)
+{
+    hwaddr work = PENTAX_GPIO(0xD0014188) + 0x40000000ULL;
+    uint32_t ysz = PENTAX_GPIO(0xD0014104);
+    g_autofree uint8_t *grey = g_malloc(ysz * 3 / 2);
+    int k;
+
+    memset(grey, 0x80, ysz * 3 / 2);
+    while (pentax_h264_n[0] && pentax_h264_n[1] < 16 &&
+           pentax_h264_n[2] < 16 && ysz <= 16 * MiB) {
+        uint8_t idx = pentax_h264_q[0][0], cpb[0x14], dpb[0x60] = { 0 };
+
+        k = ctz32(~pentax_h264_dbusy);
+        if (k >= PENTAX_DPB) {
+            break;                      /* every bank held: wait for 8 */
+        }
+        pentax_h264_dbusy |= 1u << k;
+        PENTAX_WR(PENTAX_GPIO(0xD0014100) + 0x40000000ULL +
+                  (hwaddr)k * PENTAX_GPIO(0xD0014108), grey, ysz * 3 / 2);
+        PENTAX_RD(work + 0x40 * idx, cpb, sizeof(cpb));
+        stl_be_p(dpb, pentax_h264_dserial++);
+        stl_be_p(dpb + 4, 0x1000000);
+        memcpy(dpb + 0xC, cpb + 0xC, 8);        /* PTS, DTS */
+        memcpy(dpb + 0x40, cpb, 4);             /* the stream's serial */
+        PENTAX_WR(work + 0xC00 + 0x60 * k, dpb, sizeof(dpb));
+        pentax_h264_q[2][pentax_h264_n[2]++] = k;
+        pentax_h264_q[1][pentax_h264_n[1]++] = idx;
+        memmove(pentax_h264_q[0], pentax_h264_q[0] + 1, --pentax_h264_n[0]);
+    }
+}
+
 static void pentax_h264_encode(void *opaque)
 {
     hwaddr work = PENTAX_GPIO(0xD0014188) + 0x40000000ULL;
@@ -865,6 +930,13 @@ static void pentax_h264_encode(void *opaque)
     uint32_t ls = PENTAX_GPIO(0xD00141AC) & 0xFFF, ysz = PENTAX_GPIO(0xD00141A4);
     int w = ls & ~15, h = ls ? ysz / ls & ~15 : 0, i;
 
+    if (pentax_h264_dec) {
+        pentax_h264_decode();
+        pentax_h264_sta |= (pentax_h264_n[2] ? 0x1000 : 0) |
+                           (pentax_h264_n[1] ? 0x2000 : 0);
+        pentax_h264_update();
+        return;
+    }
     if (w < 16 || h < 16 || w > 4096 || h > 2304) {
         qemu_log_mask(LOG_GUEST_ERROR, "pentax: h264 frame %d x %d\n", w, h);
         return;
@@ -925,11 +997,18 @@ static void pentax_h264_cmd(uint32_t cmd)
     int i, n;
 
     switch (cmd) {
-    case 0x100:                     /* encode set-up */
-        pentax_h264_wp = 0;
+    case 0x100:                     /* encode / decode set-up */
+        pentax_h264_wp = pentax_h264_dserial = pentax_h264_dbusy = 0;
         memset(pentax_h264_n, 0, sizeof(pentax_h264_n));
         break;
     case 1:                         /* Vraw EncReq: queue the banks */
+        if (pentax_h264_dec) {      /* Vcpb DecReq: one stream */
+            i = lduw_le_p(H264_W(0x25F9));
+            if (i < 0x20 && pentax_h264_n[0] < 16) {
+                pentax_h264_q[0][pentax_h264_n[0]++] = i;
+            }
+            break;
+        }
         n = pentax_h264_get(0x25E9, b);
         for (i = 0; i < n && pentax_h264_n[0] < 16; i++) {
             if (b[i] < 0x30) {
@@ -938,13 +1017,34 @@ static void pentax_h264_cmd(uint32_t cmd)
         }
         break;
     case 2:
+        if (pentax_h264_dec) {      /* Vcpb Free */
+            pentax_h264_put1(0x25FA, pentax_h264_q[1], &pentax_h264_n[1],
+                             0x2000);
+            break;
+        }
         pentax_h264_put(0x25EF, pentax_h264_q[1], &pentax_h264_n[1], 0x2000);
         break;
     case 4:
+        if (pentax_h264_dec) {      /* Vdpb DecDone */
+            pentax_h264_put1(0x25FC, pentax_h264_q[2], &pentax_h264_n[2],
+                             0x1000);
+            break;
+        }
         pentax_h264_put(0x25F5, pentax_h264_q[2], &pentax_h264_n[2], 0x1000);
         break;
     case 8:                         /* Vstrm Free: clear their valid bit */
-        n = pentax_h264_get(0x25FB, b);
+        if (pentax_h264_dec) {      /* Vdpb Free: one bank */
+            i = lduw_le_p(H264_W(0x25FF));
+            pentax_h264_dbusy &= ~(1u << MIN(i, 31));
+            n = 1;
+            b[0] = i;
+            if (pentax_h264_n[0] && pentax_h264_t) {    /* stalled */
+                timer_mod(pentax_h264_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                          + SCALE_MS);
+            }
+        } else {
+            n = pentax_h264_get(0x25FB, b);
+        }
         for (i = 0; i < n; i++) {
             hwaddr a = PENTAX_GPIO(0xD0014188) + 0x40000000ULL + 0xC04 +
                        0x60 * MIN(b[i], 0x2F);
@@ -1027,6 +1127,8 @@ void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         pentax_h264_update();
     } else if (pa == 0xD0018050) {
         pentax_h264_cmd(val);
+    } else if (pa == 0xD0014100 || pa == 0xD00141A0) {
+        pentax_h264_dec = pa == 0xD0014100; /* only an encode sets 0x1A0 */
     }
     if (pa == 0x2002A300) {
         pentax_axi_a &= ~val;

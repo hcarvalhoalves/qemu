@@ -233,6 +233,7 @@ void pentax_iza_lv_frame(void);
 /* codec.c: RAW, JPEG and H.264 codecs */
 uint32_t pentax_codec_rd(hwaddr pa, uint32_t val);
 void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+extern hwaddr pentax_jpg_c420;     /* CbCr plane of the last 4:2:0 decode */
 #ifdef CONFIG_VNC_JPEG
 typedef struct {
     struct jpeg_error_mgr pub;
