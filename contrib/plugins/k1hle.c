@@ -39,11 +39,13 @@
  *    0xD0002018 b1.
  * 5. Still capture (Space in viewfinder mode). ReleaseService drive events
  *    (listener FUN_40261a68, r0 = this from any Permit entry 0x402620d0 /
- *    0x40262040 / 0x40262200 / 0x4026232c / 0x402623d0) are posted instead
+ *    0x40262040 / 0x4026232c / 0x402623d0) are posted instead
  *    of driving the mirror and shutter:
  *      PermitMirrorUp's request FUN_4057b5dc   -> 0x400001
  *      PermitExposure's request FUN_4057beb8   -> 0x400004
- *      PermitMirrorDown FUN_40262200           -> +0x3b = 3, 0x400002
+ *      PermitMirrorDown FUN_40262200's request -> 0x400002 in place of
+ *        its post of drive-task flag 0x10 (bl at 0x4057c0e8); the permit
+ *        body runs (state +0x3b = 3)
  *      CaptureBayer waits (FUN_4067b8f0) at lr 0x4038a82c -> 0x400005,
  *      at lr 0x4038a8ec -> 0x400018 (the listener returns past the wait).
  *    Also: ReleaseCheck FUN_402bd9b8 (r4 = this) gets its gate bytes
@@ -116,8 +118,9 @@
  *    +0x17e set by FUN_4092ea7c, and none of the KP drive hooks runs).
  *    Job 5 (capture), KP, as on the K-1 II: PermitMirrorUp 0x403552e8 /
  *    request FUN_4035b108 -> 0x400001, PermitExposure 0x403554f8 / request
- *    FUN_4035b274 -> 0x400004, PermitMirrorDown 0x403555b0 -> +0x38 = 3,
- *    0x400002, CaptureBayer's waits at lr 0x40934938 / 0x40934a2c ->
+ *    FUN_4035b274 -> 0x400004, PermitMirrorDown 0x403555b0's request
+ *    FUN_4035b378 -> 0x400002 in place of its post (b at 0x4035b3e8),
+ *    CaptureBayer's waits at lr 0x40934938 / 0x40934a2c ->
  *    0x400005 / 0x400018, then the sequence end FUN_4035564c (what
  *    CaptureBayer calls itself with ID 0) at PermitMirrorDown's return
  *    sites (without it the GUI stayed in mode 259 and A stopped scanning
@@ -179,12 +182,12 @@ enum { OPEN, CLOSE, READ, SEEK, GSIZE, SRIC, MARK, SHO, SHC, SHO_B, SHC_B,
 static const uint64_t fnpcs[2][NFN] = {
     { 0x40635008, 0x406350fc, 0x40635188, 0x406352e4, 0x406353fc, 0,
       0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448, 0x4057b5dc,
-      0x4057beb8, 0x40262200, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
+      0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0, 0x40262040,
       0x404b41b0, 0x4050f76c, [CAPT] = 0x40389180,
       [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
     { 0x40702bf4, 0x40702ce8, 0x40702d74, 0x40702ed0, 0x40702fe8, 0x404e0088,
       0x404998ec, 0x40355690, [SHO_B] = 0x40355718, [MUP] = 0x4035b108,
-      0x4035b274, 0x403555b0, 0x40741154, [PMUP] = 0x403552e8, 0x403554f8,
+      0x4035b274, 0x4035b3e8, 0x40741154, [PMUP] = 0x403552e8, 0x403554f8,
       [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
       [PHOLD] = 0x4070c868, [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
@@ -207,13 +210,13 @@ static const char *const fnname[NFN] = {
 static const uint32_t fnsum[2][NFN + 5] = {
     { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0,
       0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca, 0xedfc5c80,
-      0x723e63b3, 0xeb9b90df, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a, 0xd65e6655,
+      0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a, 0xd65e6655,
       0xad1cb1f9, 0x516dd142, 0, 0x191ec52a, 0x99b95b21, 0x3cbfa664,
       0x3cbfa664,
       0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
     { 0x1afaf366, 0x673fd0ec, 0xfec3bf75, 0xfec3bf75, 0x9f80e2ab, 0x1add4724,
       0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0, 0x25910d81,
-      0xacef8304, 0xc76eb127, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b, 0xd65e6655,
+      0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b, 0xd65e6655,
       0xb3953cca, 0x516dd142, 0xf4938a0d, 0xc5668372, 0xede1d0d1, 0xbc27c260,
       0xbc27c260,
       0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
@@ -221,18 +224,17 @@ static const uint32_t fnsum[2][NFN + 5] = {
 static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
 /*
  * Per-firmware constants: ReleaseService drive-event listener (this, event,
- * arg) and its state byte; the WAIT hook's callers: DspState (lr gets a
+ * arg); the WAIT hook's callers: DspState (lr gets a
  * 1 ms timeout; KP only, see job 5) and CaptureBayer's two drive waits
  * (0x400005, 0x400018);
  * the Tv and Av bytes in CaptureBayer's recipe and the LV AE's cfg pointer
  * and lens Av (job 7).
  */
 static const struct {
-    uint32_t relcb, st, dsp_lr, cb_lr[2], tv, av, aecfg, aeav;
+    uint32_t relcb, dsp_lr, cb_lr[2], tv, av, aecfg, aeav;
 } mdls[2] = {
-    { 0x40261a68, 0x3b, 0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10,
-      0x08, 0x88 },
-    { 0x40354e1c, 0x38, 0x40635518, { 0x40934938, 0x40934a2c }, 0x44, 0x48,
+    { 0x40261a68, 0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10, 0x08, 0x88 },
+    { 0x40354e1c, 0x40635518, { 0x40934938, 0x40934a2c }, 0x44, 0x48,
       0x0c, 0x84 },
 };
 static const uint64_t *fnpc = fnpcs[0];
@@ -452,21 +454,20 @@ static void hit(unsigned int vcpu, void *ud)
         rd(4) != mdls[mdl].cb_lr[1]) {
         return;
     }
-    if (fn == SHO || fn == SHC || fn == MDN || fn == PMUP || fn == PEXP) {
-        uint8_t st = 3;
-
+    if (fn == SHO || fn == SHC || fn == PMUP || fn == PEXP) {
         shutter_this = rd(0);
         if (fn == SHC && mdl == 1) {
             seq_end = 2;        /* KP LV still: ends after the close */
         }
-        if (fn != MDN) {
-            return;
-        }
-        wrm(shutter_this + mdls[mdl].st, &st, 1);
+        return;
+    }
+    if (fn == MDN) {
+        /* in the request: this is ReleaseService, saved by PMUP / PEXP */
         if (mdl == 0) {
             uint8_t ph = 6;     /* the drive task's "mirror down" phase */
 
             wrm(REL_PHASE, &ph, 1);
+            wr(4, fnpc[MDN] + 4);   /* K-1 II: a bl, return after it */
         }
         seq_end = 2;
     }
