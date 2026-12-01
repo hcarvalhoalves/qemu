@@ -124,11 +124,9 @@
  *    GPIO 0xD0002044 b2, reads high: af=0), where A never clears it;
  *    without the hook no still released. With af=1 A keeps it set until
  *    it focuses (AF-S, focus priority), and the KP's AF never focuses
- *    yet, so there only MF (J) releases. PHOLD: the LV
- *    still's shutter close FUN_40355838 waits with no timeout for the
- *    power hold (FUN_4070c868, item 4), which the skipped drive task
- *    holds; called from there it returns 1 (the K-1 II only asserts
- *    IsPowerHoldOn there).
+ *    yet, so there only MF (J) releases. The LV still's shutter close
+ *    FUN_40355838 waits for the power hold (FUN_4070c868, item 4): A's
+ *    power hold, on from LV entry ("PH OFF->ON"), so it needs no hook.
  *    The DspState wait (flag 0x1000, lr 0x40635518 in
  *    FUN_40741154) gets the 1 ms timeout, and SRDT: FUN_405ee970 (Exif
  *    tag writer FUN_405d79ac, tag 0x241 via FUN_406fe87c) returns at once.
@@ -177,7 +175,7 @@ static const uint64_t fnpcs[2][NFN] = {
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
       [RGATE] = 0x4045f68c, [APO] = 0x404a8290, [SRDT] = 0x405ee970,
-      [PHOLD] = 0x4070c868, [SHC] = 0x40355838,
+      [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
 };
@@ -381,12 +379,6 @@ static void hit(unsigned int vcpu, void *ud)
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             m[2]);
         qemu_plugin_outs(s);
-        return;
-    }
-    if (fn == PHOLD) {
-        if (rd(4) == 0x40355854) {
-            ret(1);             /* KP: power hold, see top */
-        }
         return;
     }
     if (fn == SRDT) {
