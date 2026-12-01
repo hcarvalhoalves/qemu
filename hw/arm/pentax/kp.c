@@ -191,7 +191,7 @@ static const PentaxBody kp_body = {
      */
     .cis = { PENTAX_CIS_SPI, 0, 0, 30, 0, 0, 0x81, 2,
              { 7, 8, 6 }, { 3, 0, 0 }, { 0x1D, 0x1E, 4 }, 2, 0, 1586, 10511,
-             0, kp_cis_modes, ARRAY_SIZE(kp_cis_modes) },
+             0, kp_cis_modes, ARRAY_SIZE(kp_cis_modes), 0x0A, 42 },
 };
 
 static void kp_init(MachineState *machine)

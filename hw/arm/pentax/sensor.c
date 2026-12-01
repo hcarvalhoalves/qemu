@@ -931,17 +931,22 @@ static void pentax_lv_raw_row(int y, int w, int h, uint8_t *ycc)
  * OK magnifies: the sensor changes readout mode (K-1 II and KP x2/x4:
  * 1/3 x 1/3, 2444x1630 / 2000x1334, the whole picture) and the matrix
  * picks the centre (m2 = m5), the 4-way pad moves m0/m1. KP x8/x16: a
- * 1:1 band of 6000x1200 lines. So the window is (m0, m1) + (m2, m5) x port
- * 1 in the B2Y window; its lines cover the picture height times band =
- * PDIVSIZ / PDIHSIZ x m2 / m5 x 3:2 (the matrix keeps the picture's
- * aspect, so the vertical subsampling is m2 / m5 times the horizontal).
- * ponytail: the band is centred (the KP's band origin, INF CIS registers
- * 0x0A/0x0B, is not decoded) and the picture is 3:2; within 1% of the
- * whole picture is the whole picture, as LV's matrix maps to 2443 of
- * 2444 columns.
+ * 1:1 band of 6000x1200 lines; K-1 II x8, x10, x16: 7332x950, 950, 900.
+ * So the window is (m0, m1) + (m2, m5) x port 1 in the B2Y window; its
+ * lines cover the picture height times band = PDIVSIZ / PDIHSIZ x m2 / m5
+ * x 3:2 (the matrix keeps the picture's aspect, so the vertical
+ * subsampling is m2 / m5 times the horizontal). A 1:1 band starts at the
+ * sensor line in CIS registers band_reg (K-1 II 8/9, KP 0x0A/0x0B; the
+ * count follows, 950 / 1200): a vertical pan moves m1 within the band and,
+ * past its edge, the band (K-1 II: start + m1 stays the same line). The
+ * picture's top is line band_top (INF: the first zoom's band is centred,
+ * K-1 II 2014 for 950 of 4888 lines, KP 1442 for 1200 of 4000).
+ * ponytail: the picture is 3:2; within 1% of the whole picture is the
+ * whole picture, as LV's matrix maps to 2443 of 2444 columns.
  */
 static void pentax_lv_window(void)
 {
+    const PentaxCis *c = &pentax_body->cis;
     uint32_t l = PENTAX_IZA(0x80C + 0x20 * 5), s1 = PENTAX_IZA(0x260), t[21];
     double ph = PENTAX_W20(0x20061140) & 0x3FFF;
     double pv = PENTAX_W20(0x20061144) & 0x3FFF;
@@ -965,6 +970,11 @@ static void pentax_lv_window(void)
     band = MIN(pv / ph * m[2] / m[5] * 1.5, 1);
     z[0] = m[0] / ph;
     z[1] = (1 - band) / 2 + band * m[1] / pv;
+    if (band < 1 && c->band_reg) {
+        z[1] = (pentax_cis_reg[c->band_reg] |
+                pentax_cis_reg[c->band_reg + 1] << 8) - c->band_top + m[1];
+        z[1] *= 1.5 / ph;
+    }
     z[2] = m[2] * (s1 & 0xFFFF) / ph;
     z[3] = band * m[5] * (s1 >> 16 & 0x3FFF) / pv;
     if (fabs(z[0]) < 0.01 && fabs(z[1]) < 0.01 && z[2] > 0.99 &&

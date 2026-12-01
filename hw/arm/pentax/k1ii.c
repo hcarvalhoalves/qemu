@@ -71,7 +71,9 @@ static const PentaxPpuReply k1ii_ppu[] = {
  * Readout modes (the sensor wrapper's table, one {HMAX, VMAX} record per
  * mode, FUN_40469a80): LV is mode 11 (640, 1404), LV zoom mode 5 (640,
  * 2808, twice the frame); the firmware writes CIS register 0 = 0x84 for
- * LV and 0x64 for zoom (FACT, traces).
+ * LV and 0x64 for zoom x2 / x4 (FACT, traces). x8-x16 write 0x44 (reg 1
+ * = 1, a 1:1 band, sensor.c): its timing is not measured, so its
+ * exposure takes LV's.
  */
 static const PentaxCisMode k1ii_cis_modes[] = {
     { 0x64, 2808, 11881 },
@@ -104,7 +106,7 @@ static const PentaxBody k1ii_body = {
      */
     .cis = { PENTAX_CIS_GPIO, 0xD000203C, 0xD0002028, 7, 2, 3, 0x02, 1,
              { 6, 7, 6 }, { 2, 3, 4 }, { 0x22, 0x23, 4 }, 1, 1, 1404, 11881,
-             0, k1ii_cis_modes, ARRAY_SIZE(k1ii_cis_modes) },
+             0, k1ii_cis_modes, ARRAY_SIZE(k1ii_cis_modes), 8, 45 },
     /* the viewfinder AE sensor's AFE takes the SPI unit (sensor.c) */
     .ae_afe_spi = true,
     .raw_w = 7392, .raw_h = 4950,

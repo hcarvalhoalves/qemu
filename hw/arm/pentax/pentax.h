@@ -108,6 +108,8 @@ typedef struct {
     uint16_t mode_reg;                  /* other modes (zoom): their timing */
     const PentaxCisMode *modes;
     unsigned nmodes;
+    uint8_t band_reg;       /* LV zoom's 1:1 band: first line, regs lo, hi */
+    uint16_t band_top;      /* the line in it that is the picture's top */
 } PentaxCis;
 
 typedef struct PentaxBody {
