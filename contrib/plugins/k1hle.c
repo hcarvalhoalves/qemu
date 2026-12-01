@@ -442,7 +442,13 @@ static void hit(unsigned int vcpu, void *ud)
         }
         wr(0, shutter_this);
         wr(1, e);
-        wr(2, 0);
+        /*
+         * KP: the drive task posts 0x400004 with 1 after an exposure it
+         * completed, 0 when cancelled (FUN_40371fbc: r7 = 1, 0 with its
+         * +0xae); the listener stores arg == 0 in +0x43, which CaptureBayer
+         * reads (FUN_40355588) as "Exposure is Canceled!".
+         */
+        wr(2, mdl == 1 && e == 0x400004);
         qemu_plugin_outs(m);
         qemu_plugin_set_pc(mdls[mdl].relcb);
         return;
