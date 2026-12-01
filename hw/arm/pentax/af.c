@@ -587,20 +587,58 @@ void pentax_af_wr(hwaddr pa)
  * type 3 (zones 0 and 6, areas 18 and 29) 20 and 106, 42. A reverses the
  * pixel order of areas 0-17 (FUN_4009c78c, FUN_400a63c4).
  * ponytail: as on the K-1 II (af_pixel), each pair of images sees one
- * texture, image 0 shifted by +d/2 and image 1 by -d/2 pixels (-d on AD0,
- * whose order A reverses), the second sub-line AF_SUBLINE further, each
- * zone its own stretch; the rest of the zone reads AF_GAP. Calibration
- * knobs: AF_KP_PD_K, AF_KP_PD_0. Open: a half-press still steps the lens
- * to a hard stop and never measures a valid defocus (TODO.md, KP AF).
+ * texture (af_noise), image 0 shifted by +d/2 and image 1 by -d/2 pixels,
+ * the second sub-line AF_SUBLINE further, each zone its own stretch; the
+ * rest of the zone reads AF_GAP.
+ * F (lldb on A's correlation 0x4007d2e0 and per-area result 0x4009877c):
+ * with d of opposite sign on AD0 and AD1 the areas' shifts (+98) came out
+ * about +280 and -290 at one lens position, so A had no consistent defocus;
+ * with one sign they agree and AF-S reaches the subject. With one phase
+ * per pulse for every line type, the drive from a still measurement and
+ * the one from the slow drive's measurements disagreed by about 3x (the
+ * image separations: type 1 265 pairs, types 2 / 3 84 / 86): d is
+ * AF_KP_PD_K / separation per pulse (INF, fitted: about 0.0027 per pulse
+ * on type 1 and 0.0081 on types 2 / 3 make them agree; AF-S then settles
+ * within 10 pulses of 800 and 400). Calibration knobs: AF_KP_PD_K,
+ * AF_KP_PD_0.
  */
 #define AF_PPU_AD_NS 1000000            /* INF: per line, a calibration knob */
-#define AF_KP_PD_K   0.0027             /* pixels of phase per AF pulse */
+/* pixels of phase per AF pulse, times the image separation (pairs) */
+#define AF_KP_PD_K   0.70
 #define AF_KP_PD_0   0.0                /* phase at focus, pixels */
 
-static double af_kp_phase(void)
+/* the phase between an area's images, sep pairs apart, in pixels */
+static double af_kp_phase(int sep)
 {
-    return AF_KP_PD_K * (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)) +
-           AF_KP_PD_0;
+    return AF_KP_PD_K / sep *
+           (af_img - (int)MIN(pentax_af_focus, AF_TRAVEL)) + AF_KP_PD_0;
+}
+
+/*
+ * af_texture's knots take bits 16-24 of a multiplicative hash, which step
+ * by about 23 from one knot to the next: a sawtooth, not noise. The KP's
+ * filtered images (A's correlation input, traced) were then periodic within
+ * A's search range and every area came out NG. These knots mix the bits
+ * (lowbias32): aperiodic.
+ */
+static int af_knot(int64_t k)
+{
+    uint32_t x = k;
+
+    x ^= x >> 16;
+    x *= 0x7FEB352D;
+    x ^= x >> 15;
+    x *= 0x846CA68B;
+    x ^= x >> 16;
+    return (int)(x & 0x1FF) - 256;
+}
+
+static double af_noise(double x)
+{
+    int64_t k = floor(x / AF_KNOT);
+    double t = x / AF_KNOT - k, a = af_knot(k), b = af_knot(k + 1);
+
+    return a + (b - a) * t * t * (3 - 2 * t);
 }
 
 /* sample s of AD0 (l = 0) or AD1 (l = 1) */
@@ -611,7 +649,6 @@ static uint16_t af_pixel_kp(int l, uint32_t s)
         { 7, 91, 70 }, { 20, 106, 42 },     /* AD1: types 2, 3 */
     };
     uint32_t zs = l ? 336 : 648, z = s / zs, p = s % zs / 2;
-    double d = l ? af_kp_phase() : -af_kp_phase();
     int t, side, x;
 
     for (t = 2 * l; t < 2 * l + 2; t++) {
@@ -621,9 +658,11 @@ static uint16_t af_pixel_kp(int l, uint32_t s)
         for (side = 0; side < 2; side++) {
             x = p - img[t][side];
             if (x >= 0 && x < img[t][2]) {
-                return 0x200 + af_texture(x + AF_SUBLINE * (s & 1) +
-                                          AF_LINE1 * (t * 8 + z) +
-                                          (side ? -d / 2 : d / 2));
+                double d = af_kp_phase(img[t][1] - img[t][0]);
+
+                return 0x200 + af_noise(x + AF_SUBLINE * (s & 1) +
+                                        AF_LINE1 * (t * 8 + z) +
+                                        (side ? -d / 2 : d / 2));
             }
         }
     }
@@ -694,7 +733,7 @@ uint8_t pentax_afppu_xfer(uint8_t out)
                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AF_PPU_AD_NS);
             pentax_af_motor();
             af_img = af_pos;
-            af_log_read(af_kp_phase(), 1);
+            af_log_read(af_kp_phase(106), 1);
         }
         return 0;
     }
