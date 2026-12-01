@@ -709,10 +709,11 @@ uint8_t pentax_dpu_xfer(uint8_t out)
  * (FUN_4001d5e0, low 16 bits, 2 counts per detent, FUN_400bfc60) and, when
  * non-zero, writes reload +4 = 0 and CCR +0x14 bit6 (FUN_400c21c4); either
  * clears the count here. +2 on the front channel gives fd = -1.
- * Keys are level-only (no repeat: B's GUI makes repeat/long press); hold
- * >= 150 ms, A scans about every 42 ms. Playback (sw_disp 0x2f) is a
- * sub-MCU switch: CpuSwitch byte 0 bit 2 (location table 0x40A51D44:
- * SwitchInfo byte 12 mask 0x04, via B FUN_405f710c and A FUN_400bf2dc);
+ * Keys are level-only (no repeat: B's GUI makes repeat/long press); the
+ * key queue (below) holds each level >= 150 ms, A scans about every 42 ms.
+ * Playback (sw_disp 0x2f) is a sub-MCU switch: CpuSwitch byte 0 bit 2
+ * (location table 0x40A51D44: SwitchInfo byte 12 mask 0x04, via B
+ * FUN_405f710c and A FUN_400bf2dc);
  * each change pushes a 0x41 frame (so does the K-1 II's GPS button, bit 6).
  * Not wired: the light switch (sw_light 0x30, bit 5).
  */
@@ -778,11 +779,8 @@ static bool pentax_dial(int n, int q, int dig)
 
 static FILE *pentax_keys_log;     /* keys-log, below */
 
-static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
-                             InputEvent *evt)
+static void pentax_key_apply(int q, bool down)
 {
-    int q = qemu_input_key_value_to_qcode(evt->u.key.data->key);
-    bool down = evt->u.key.data->down;
     uint8_t sw0 = pentax_mcu_sw[0];
     int i, dig = q == Q_KEY_CODE_0 ? 0 :
                  q >= Q_KEY_CODE_1 && q <= Q_KEY_CODE_9 ? q - Q_KEY_CODE_1 + 1
@@ -793,12 +791,6 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
     }
     if (dig >= 0 && pentax_shift) {
         dig += 10;
-    }
-    if (pentax_keys_log) {
-        fprintf(pentax_keys_log, "%.6f %s %s\n",
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
-                QKeyCode_str(q), down ? "down" : "up");
-        fflush(pentax_keys_log);
     }
     for (i = 0; i < ARRAY_SIZE(pentax_kmap); i++) {
         pentax_key(&pentax_kmap[i], q, down);
@@ -825,6 +817,73 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
             i++;
         }
     }
+}
+
+/*
+ * Key queue. A scans the keys about every 42 ms, and B's GUI, running on
+ * an emulated core slower than the real one, drops a press that comes while
+ * it still draws the previous one (K-1 II menu, 7 Right taps: 40 ms down /
+ * 40 ms up moved 2 tabs, 200/200 moved 6, 150 down / 300 up or 250/250 all
+ * 7). So events go through a FIFO, and the board applies each one only once
+ * the previous change of that key has stood PENTAX_KEY_HOLD and the last
+ * key-down of any key PENTAX_KEY_GAP, both in virtual time (keys= runs stay
+ * deterministic). Repeated downs (host autorepeat) and ups of a released
+ * key are dropped.
+ * ponytail: fixed times, so fast taps lag (about 2 a second); wait on the
+ * GUI having taken the key if that ever matters.
+ */
+#define PENTAX_KEY_HOLD (150 * SCALE_MS)
+#define PENTAX_KEY_GAP  (500 * SCALE_MS)
+
+static uint16_t pentax_kq[256];             /* qcode << 1 | down */
+static unsigned pentax_kq_rd, pentax_kq_wr;
+static int64_t pentax_kq_ready[Q_KEY_CODE__MAX], pentax_kq_next_down;
+static bool pentax_kq_down[Q_KEY_CODE__MAX];   /* as queued */
+static QEMUTimer *pentax_kq_t;
+
+static void pentax_kq_pump(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while (pentax_kq_rd != pentax_kq_wr) {
+        uint16_t e = pentax_kq[pentax_kq_rd % ARRAY_SIZE(pentax_kq)];
+        int64_t t = pentax_kq_ready[e >> 1];
+
+        if (e & 1) {
+            t = MAX(t, pentax_kq_next_down);
+        }
+        if (now < t) {
+            timer_mod(pentax_kq_t, t);
+            return;
+        }
+        pentax_kq_ready[e >> 1] = now + PENTAX_KEY_HOLD;
+        if (e & 1) {
+            pentax_kq_next_down = now + PENTAX_KEY_GAP;
+        }
+        pentax_kq_rd++;
+        pentax_key_apply(e >> 1, e & 1);
+    }
+}
+
+static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
+                             InputEvent *evt)
+{
+    int q = qemu_input_key_value_to_qcode(evt->u.key.data->key);
+    bool down = evt->u.key.data->down;
+
+    if (pentax_keys_log) {
+        fprintf(pentax_keys_log, "%.6f %s %s\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
+                QKeyCode_str(q), down ? "down" : "up");
+        fflush(pentax_keys_log);
+    }
+    if (pentax_kq_down[q] == down ||
+        pentax_kq_wr - pentax_kq_rd == ARRAY_SIZE(pentax_kq)) {
+        return;
+    }
+    pentax_kq_down[q] = down;
+    pentax_kq[pentax_kq_wr++ % ARRAY_SIZE(pentax_kq)] = q << 1 | down;
+    pentax_kq_pump(NULL);
 }
 
 static const QemuInputHandler pentax_kbd = {
@@ -1014,6 +1073,7 @@ void pentax_kbd_init(void)
             exit(1);
         }
     }
+    pentax_kq_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_kq_pump, NULL);
     if (pentax_keys_path) {
         pentax_ks_load(pentax_keys_path);
     }
