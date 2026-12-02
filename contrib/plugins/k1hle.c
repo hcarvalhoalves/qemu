@@ -269,7 +269,7 @@ static void fb_hit(unsigned int vcpu, void *ud)
         }
         if (!said) {
             said = true;
-            qemu_plugin_outs("k1hle: first-boot=skip: auto power off skipped\n");
+            qemu_plugin_outs("k1hle: auto power off skipped\n");
         }
         wr(0, 0);                   /* return 0 to the caller */
         if (lr & 1) {
