@@ -39,7 +39,8 @@ uint32_t pentax_sraw_at;                /* where the last copied frame went */
  *  then cleared, so every pass took two frames (7 fps, "FRAME DROP 1 2"
  *  each pass; KP "Frame Drop by Process 1 2") and B spun most of the time.
  *  Stops at a VD when VHDINTENB is 0 (the firmware clears it between
- *    frames) and resumes on the same 67 ms grid when it is set again.
+ *    frames) and resumes on the same frame grid when it is set again.
+ *  A frame is 67 ms, or a still's readout frame (pentax_vd_period).
  * The picture goes in at the IZA LV job's start (IZACTL1 bit 15, set from the
  * job's first parameter byte by FUN_40636740; playback jobs leave it 0):
  * its port 1 as NV12 (Y [0x20080264] pitch [0x20080250], CbCr [0x20080268]
@@ -93,7 +94,9 @@ static uint32_t pentax_vd, pentax_yintf;
 static bool pentax_b2y_busy;
 static bool pentax_vd_phase;
 static QEMUTimer *pentax_vd_t;
-static int64_t pentax_vd_t0;    /* first VD: origin of the 67 ms grid */
+static int64_t pentax_vd_t0;    /* the last VD: origin of the frame grid */
+
+static int64_t pentax_vd_period(void);
 
 /*
  * The last grid point at or before now. Timers re-armed from now (+ 67 ms)
@@ -105,7 +108,7 @@ static int64_t pentax_vd_grid(void)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    return now - (now - pentax_vd_t0) % (67 * SCALE_MS);
+    return now - (now - pentax_vd_t0) % pentax_vd_period();
 }
 
 static uint32_t pentax_pw[7], pentax_obd[2], pentax_pw_pend;
@@ -276,6 +279,34 @@ static void pentax_cis_vd(void)
            pentax_cis_reg, sizeof(pentax_cis_reg));
     memcpy(pentax_cis_lat[0], pentax_cis_reg, sizeof(pentax_cis_reg));
     pentax_cis_latched = true;
+}
+
+/*
+ * The frame the last VD started: its readout mode's VMAX x LT
+ * (PentaxCis.modes), at least the board's 67 ms LV pacing (the real LV
+ * frames are shorter, KP 16.7 ms). A still's readout frame is longer
+ * (KP mode 0, 85.4 ms) and starts when the PRO starts taking it
+ * (LVDSTRG 0x20040200 = 1, after the exposure, with the capture units;
+ * INF), so its VD marks the readout's end. CaptureBayer waits for that
+ * VD after PermitMirrorDown and then has CoreCommunication send image A
+ * 0x73 0x0a; at the next 67 ms LV tick instead it could land within 7
+ * ms before the drive's sequence end 0x71 0 (mirror down, about 50 ms
+ * after PermitMirrorDown), while A's CpuCom task served 0x73 0x0a with
+ * the message buffer busy (+0x1EF, FUN_400B1CE4), and A lost 0x71 0.
+ */
+static int64_t pentax_vd_period(void)
+{
+    const PentaxCis *c = &pentax_body->cis;
+    const uint8_t *reg = pentax_cis_latched ? pentax_cis_lat[0] :
+                         pentax_cis_reg;
+    int64_t p = 67 * SCALE_MS;
+
+    for (unsigned i = 0; i < c->nmodes; i++) {
+        if (reg[c->mode_reg] == c->modes[i].val) {
+            p = MAX(p, (int64_t)c->modes[i].vmax * c->modes[i].lt_ns);
+        }
+    }
+    return p;
 }
 
 /* analog gain in the registers reg x the digital gain PRO applies now */
@@ -1211,7 +1242,7 @@ static void pentax_aeawb(void)
  *    frame's registers would miss their VSYNC. So the VSYNC must not
  *    follow the frame end closely (F: with the VSYNC 1.2 ms after it,
  *    every frame cancelled and Space took no still).
- * Model: the AE VSYNC runs on the VD's 67 ms grid once the AFE got its
+ * Model: the AE VSYNC runs on the VD's frame grid once the AFE got its
  * first register, at the VD (frame start), 5 ms before the frame end (INF:
  * the readout; mode 0's 402 lines take 5.4 ms); at each VD frame end
  * free-running PWCH0/1 get the frame:
@@ -1250,7 +1281,7 @@ static void pentax_aes_vsync(void *opaque)
         pentax_exiu_pulse(PENTAX_EXIU_INT0);
     }
     pentax_exiu_pulse(PENTAX_EXIU_AE);
-    timer_mod(pentax_aes_t, pentax_vd_grid() + 67 * SCALE_MS);
+    timer_mod(pentax_aes_t, pentax_vd_grid() + pentax_vd_period());
 }
 
 static void pentax_aes_wr(hwaddr pa, uint64_t val)
@@ -1601,6 +1632,7 @@ static void pentax_vd_tick(void *opaque)
     }
     if (PENTAX_W20(0x2004002C) & 0x1111) {
         if (!pentax_vd_phase) {
+            pentax_vd_t0 = pentax_vd_grid();     /* this VD, on time */
             pentax_vd |= 0x1111;
             pentax_cis_vd();
         } else {
@@ -1628,7 +1660,7 @@ static void pentax_vd_tick(void *opaque)
     }
     pentax_vd_phase = !pentax_vd_phase;
     timer_mod(pentax_vd_t, pentax_vd_grid() +
-              (pentax_vd_phase ? 5 : 67) * SCALE_MS);
+              (pentax_vd_phase ? 5 * SCALE_MS : pentax_vd_period()));
 }
 
 /* ---- PPU link (mock): MFS ch4 SPI + HDMAC1 0x2C030000, GIC 0x98 ----------
@@ -2399,6 +2431,16 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
             pentax_sensor_update();
         }
     }
+    if (pa == 0x20040200 && (val & 1) && pentax_vd_t &&
+        pentax_vd_period() > 67 * SCALE_MS) {
+        /* a still's readout frame starts: its VD ends it (above) */
+        pentax_vd_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        pentax_vd_phase = false;
+        timer_del(pentax_vd_t);
+        if (PENTAX_W20(0x2004002C) & 0x1111) {
+            timer_mod(pentax_vd_t, pentax_vd_t0 + pentax_vd_period());
+        }
+    }
     if (pa == 0x20040030 || pa == 0x20061084 || pa == 0x2004002C ||
         pa == 0x20061080) {
         if (pa == 0x20040030) {
@@ -2413,7 +2455,7 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
             pentax_vd_tick(NULL);
         } else if (!timer_pending(pentax_vd_t) &&
                    (PENTAX_W20(0x2004002C) & 0x1111)) {
-            timer_mod(pentax_vd_t, pentax_vd_grid() + 67 * SCALE_MS);
+            timer_mod(pentax_vd_t, pentax_vd_grid() + pentax_vd_period());
         }
         pentax_sensor_update();
     }

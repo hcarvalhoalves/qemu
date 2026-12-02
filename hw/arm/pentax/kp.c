@@ -116,9 +116,14 @@ static const PentaxPpuReply kp_ppu[] = {
  * mode 13 (1620, 1482: a band of full-resolution lines), LT = HMAX x LV's
  * 10511 / 758 ns. The firmware writes CIS register 0 = 0x24, 0x1C, 0x0C.
  * Movie LV (1080 30p) is mode 6 (758, 3174) with 0x1C, zoom's timing.
+ * Stills: CIS register 0 = 0x04 for the readout (0x05 after it), and the
+ * sensor object (vtable 0x40E2024C; mode byte +0x80, record pointers
+ * +0x14, getters 0x409F9FC0..) is in mode 0 outside LV: (1500, 4108), an
+ * 85.4 ms frame (FACT, RAM dump at the status screen; INF that 0x04 is
+ * mode 0, as modes 0-3 share the record). Its frame times the still's VD.
  */
 static const PentaxCisMode kp_cis_modes[] = {
-    { 0x1C, 3174, 10511 }, { 0x0C, 1482, 22464 },
+    { 0x1C, 3174, 10511 }, { 0x0C, 1482, 22464 }, { 0x04, 4108, 20800 },
 };
 
 static const PentaxBody kp_body = {
