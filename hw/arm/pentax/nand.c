@@ -6,13 +6,15 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/cutils.h"
+#include "hw/core/loader.h"
 #include "pentax.h"
 
 /* ---- Denali NAND controller 0x32000000 (data) / 0x32800000 (regs) -------
- * Without nand-image= the chip is modelled as never answering: every
- * command-DMA descriptor completes at once with INTR TIME_OUT, which the
- * firmware already maps to the error it got after its own 30 ms timeouts.
- * With nand-image=FILE the chip answers (see "NAND chip" below).
+ * The board boots from the chip (pentax_nand_boot, below), so a run always
+ * has nand-image=FILE and the chip answers (see "NAND chip" below). Only
+ * blocks out of range answer as a missing chip: every command-DMA
+ * descriptor completes at once with INTR TIME_OUT, which the firmware
+ * already maps to the error it got after its own 30 ms timeouts.
  * B FUN_40549710 (CDMA mode, DAT_41211e09 == 0): ping-pong descriptors at
  * 0x30004A00/0x30004C00, waits <= 30 ms for status +0x20 bit15 of the slot
  * it reuses (FUN_4054ac38 presets both), builds the descriptor (+0 next,
@@ -193,6 +195,115 @@ void pentax_nand_load(const char *path)
         warn_report("pentax: nand-image %s: cannot extend: %s", path,
                     strerror(errno));
     }
+}
+
+/* ---- Boot from the NAND: a model of the pre-loader ----------------------
+ * The real boot ROM / IPL that starts the camera is not in any image we
+ * have (ARCHITECTURE.md, "How it boots"). FACT, the layout the user
+ * update writes (B FUN_40514C98 / FUN_40898674, run on this board):
+ * block 0 holds a map of 128 u16 physical block numbers at main +0x1000
+ * and a 4-entry map of logical blocks 0x3C..0x3F at +0x800; logical block
+ * i (128 KiB of main data, pages in order) is update file bytes 0x200 +
+ * i * 0x20000.., in physical blocks 1..0xBF; the stream there is the
+ * vendor LZ77 format (pdecomp.py) whose decoded image is what B and A
+ * run at 0x40000000 (both cores enter at the body's image B entry).
+ * INF (the model): the pre-loader follows the 128-entry map, decodes the
+ * stream to 0x40000000 and starts the cores, as -bios plain.bin did.
+ * A missing or bad map, or a stream the decoder rejects, does not boot:
+ * an error and exit 1, no fallback.
+ * ponytail: the 4-entry map is only checked against the 128-entry one
+ * (what reads it is unseen); a stored block (0xE000) is 0x6000 bytes, as
+ * in every PRIME IV stream; no bad-block check of the mapped blocks.
+ */
+#define PENTAX_NAND_BLK (PENTAX_NAND_PPB * PENTAX_NAND_MAIN)  /* main bytes */
+#define PENTAX_IMAGE_MAX (32 * MiB)
+
+static void pentax_nand_main(uint32_t b, uint8_t *dst)
+{
+    unsigned pg;
+
+    for (pg = 0; pg < PENTAX_NAND_PPB; pg++) {
+        memcpy(dst + pg * PENTAX_NAND_MAIN, pentax_nand_blk[b] ?
+               pentax_nand_blk[b] + pg * PENTAX_NAND_PAGE : pentax_nand_ff,
+               PENTAX_NAND_MAIN);
+    }
+}
+
+static G_NORETURN void pentax_nand_noboot(const char *why)
+{
+    error_report("pentax: NAND boot: %s; nothing booted (program the NAND "
+                 "with prime-iv/emulator/nandfw.py write)", why);
+    exit(1);
+}
+
+void pentax_nand_boot(void)
+{
+    g_autofree uint8_t *b0 = g_malloc(PENTAX_NAND_BLK);
+    g_autofree uint8_t *st = g_malloc(128 * PENTAX_NAND_BLK);
+    g_autofree char *why = NULL, *sum = NULL;
+    GByteArray *out = g_byte_array_new();
+    uint32_t i, p = 0, n = 0, nlz = 0, nraw = 0;
+    uint16_t m[128];
+    bool used[0xC0] = {};
+
+    if (!pentax_nand_path) {
+        pentax_nand_noboot("no nand-image=");
+    }
+    pentax_nand_main(0, b0);
+    for (i = 0; i < 128; i++) {
+        m[i] = lduw_le_p(b0 + 0x1000 + 2 * i);
+        if (m[i] == 0xFFFF) {
+            pentax_nand_noboot("no firmware map in block 0 (nothing flashed)");
+        }
+        if (m[i] < 1 || m[i] > 0xBF || used[m[i]]) {
+            why = g_strdup_printf("bad map in block 0: logical %u -> "
+                                  "physical %u", i, m[i]);
+            pentax_nand_noboot(why);
+        }
+        used[m[i]] = true;
+        pentax_nand_main(m[i], st + i * PENTAX_NAND_BLK);
+    }
+    for (i = 0; i < 4; i++) {
+        if (lduw_le_p(b0 + 0x800 + 2 * i) != m[0x3C + i]) {
+            pentax_nand_noboot("block 0's maps disagree (+0x800 and the "
+                               "128-entry map at +0x1000)");
+        }
+    }
+    while (p + 2 <= 128 * PENTAX_NAND_BLK) {
+        bool raw;
+
+        n = lduw_be_p(st + p);
+        p += 2;
+        raw = n == 0xE000;
+        if (!n || (n > 0x8000 && !raw)) {
+            break;
+        }
+        n = raw ? 0x6000 : n;
+        if (p + n > 128 * PENTAX_NAND_BLK || out->len > PENTAX_IMAGE_MAX) {
+            break;
+        }
+        if (raw) {
+            g_byte_array_append(out, st + p, n);
+            nraw++;
+        } else if (pentax_lz_block(out, st + p, n)) {
+            nlz++;
+        } else {
+            break;
+        }
+        p += n;
+    }
+    if (n || !out->len || out->len > PENTAX_IMAGE_MAX) {
+        why = g_strdup_printf("the stream does not decode (block %u at 0x%x)",
+                              nlz + nraw, p - 2);
+        g_byte_array_free(out, true);
+        pentax_nand_noboot(why);
+    }
+    sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, out->data, out->len);
+    info_report("pentax: NAND boot: map in block 0 (logical 0 at physical %u), "
+                "stream 0x%x bytes (%u blocks + %u stored), image 0x%x bytes "
+                "sha256 %s", m[0], p, nlz, nraw, out->len, sum);
+    rom_add_blob_fixed("nand-boot", out->data, out->len, 0x40000000);
+    g_byte_array_free(out, true);
 }
 
 static void pentax_nand_update(void)

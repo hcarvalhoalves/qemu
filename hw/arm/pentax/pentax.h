@@ -239,6 +239,7 @@ uint32_t pentax_nand_rd(hwaddr pa, uint32_t val);
 void pentax_nand_wr(hwaddr pa, uint64_t val);
 void pentax_nand_win(uint8_t *mem);
 void pentax_nand_load(const char *path);
+void pentax_nand_boot(void);
 
 /* display.c: XCH, LCD, scan-out, IZA */
 uint32_t pentax_display_rd(hwaddr pa, uint32_t val);
@@ -249,6 +250,7 @@ void pentax_iza_lv_frame(void);
 /* codec.c: RAW, JPEG and H.264 codecs */
 uint32_t pentax_codec_rd(hwaddr pa, uint32_t val);
 void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
+bool pentax_lz_block(GByteArray *out, const uint8_t *blk, uint32_t n);
 extern hwaddr pentax_jpg_c420;     /* CbCr plane of the last 4:2:0 decode */
 #ifdef CONFIG_VNC_JPEG
 typedef struct {

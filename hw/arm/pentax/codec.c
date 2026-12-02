@@ -1365,6 +1365,48 @@ static void pentax_relc_done(void *opaque)
     pentax_relc_update();
 }
 
+/*
+ * One block of the vendor LZ77 stream (pdecomp.py): N bytes at BLK, a
+ * 16-bit copy map then literals and 2-byte back-references, ending with
+ * a u16 0. Appends to OUT; false = not a well-formed block (a reference
+ * before the start, offset 0, or no terminator in its place).
+ */
+bool pentax_lz_block(GByteArray *out, const uint8_t *blk, uint32_t n)
+{
+    uint32_t p = 0, map = 0, mask = 0;
+
+    while (p + 2 < n) {
+        if (!mask) {
+            map = lduw_be_p(blk + p);
+            p += 2;
+            mask = 0x8000;
+            continue;
+        }
+        if (map & mask) {
+            uint32_t len = (blk[p] & 7) + 3, off, i, b;
+
+            off = (blk[p] & 0xF8) << 5 | blk[p + 1];
+            p += 2;
+            if (len == 10) {
+                do {
+                    b = blk[p++];
+                    len += b;
+                } while (b == 0xFF && p < n);
+            }
+            if (!off || off > out->len) {
+                return false;
+            }
+            for (i = 0; i < len; i++) {         /* may overlap the cursor */
+                g_byte_array_append(out, out->data + out->len - off, 1);
+            }
+        } else {
+            g_byte_array_append(out, blk + p++, 1);
+        }
+        mask >>= 1;
+    }
+    return p + 2 == n && !blk[p] && !blk[p + 1];
+}
+
 static void pentax_relc_decode(void)
 {
     AddressSpace *as = &address_space_memory;
@@ -1374,12 +1416,12 @@ static void pentax_relc_decode(void)
     uint8_t *blk = g_malloc(0x8000), hdr[2];
 
     while (out->len < 64 * MiB) {
-        uint32_t n, p = 0, map = 0, mask = 0;
+        uint32_t n;
 
         address_space_read(as, src, at, hdr, 2);
         src += 2;
         n = lduw_be_p(hdr);
-        if (!n || n > 0x8000) {
+        if (!n || (n > 0x8000 && n != 0xE000)) {
             break;                              /* end (or not a stream) */
         }
         if (n == 0xE000) {                      /* stored block */
@@ -1391,37 +1433,10 @@ static void pentax_relc_decode(void)
         }
         address_space_read(as, src, at, blk, n);
         src += n;
-        while (p + 2 < n) {
-            if (!mask) {
-                map = lduw_be_p(blk + p);
-                p += 2;
-                mask = 0x8000;
-                continue;
-            }
-            if (map & mask) {
-                uint32_t len = (blk[p] & 7) + 3, off, i, b;
-
-                off = (blk[p] & 0xF8) << 5 | blk[p + 1];
-                p += 2;
-                if (len == 10) {
-                    do {
-                        b = blk[p++];
-                        len += b;
-                    } while (b == 0xFF && p < n);
-                }
-                if (!off || off > out->len) {
-                    goto done;                  /* corrupt: stop here */
-                }
-                for (i = 0; i < len; i++) {     /* may overlap the cursor */
-                    g_byte_array_append(out, out->data + out->len - off, 1);
-                }
-            } else {
-                g_byte_array_append(out, blk + p++, 1);
-            }
-            mask >>= 1;
+        if (!pentax_lz_block(out, blk, n)) {
+            break;                              /* corrupt: stop here */
         }
     }
-done:
     address_space_write(as, dst, at, out->data, out->len);
     g_byte_array_free(out, true);
     g_free(blk);

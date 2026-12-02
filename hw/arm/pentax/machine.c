@@ -12,8 +12,8 @@
  * ch5 = console on serial0), IPCU mailboxes with interrupts (soc.c), the
  * body sub-MCU on MFS ch2 + GPIO handshakes, A's DPU IO expander on MFS
  * ch1, EXIU, host keyboard -> body buttons/dials (io.c), a Denali NAND
- * controller (no chip answering unless nand-image= gives one) and the DMA
- * channel its driver uses (nand.c), the TransRect fill/copy engine, LCD
+ * controller with the chip in nand-image= (the board boots from it) and
+ * the DMA channel its driver uses (nand.c), the TransRect fill/copy engine, LCD
  * VSYNC and scan-out (NV12 main layer + OSD planes -> a 720x480 console),
  * the IZA image engine (rotate, resize, fill as used by playback;
  * display.c), the RAW, JPEG and H.264 codecs (codec.c) and, for live
@@ -28,9 +28,11 @@
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        [,jack=0|1|2|3][,board-id=0..15]
- *        -bios FIRMWARE [-drive if=sd,format=raw,file=sd.img]
- *   (32 MB raw image, loaded at 0x40000000; both cores start at the body's
- *   image B entry, in Secure SVC, MMU off). mmio-log records every write
+ *        [-drive if=sd,format=raw,file=sd.img]
+ *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
+ *   firmware the user update flashed there is decoded to 0x40000000 and
+ *   both cores start at the body's image B entry, in Secure SVC, MMU off;
+ *   -bios and -kernel are refused. mmio-log records every write
  *   to the imaging pipeline windows (0x20000000-0x27FFFFFF,
  *   0xD0000000-0xD00FFFFF except GPIO 0xD0002xxx) as "cpu addr size value
  *   lr" (hex).
@@ -432,14 +434,12 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
     pentax_display_init();
     pentax_kbd_init();
 
-    if (!machine->firmware) {
-        error_report("pentax: pass the firmware image with -bios");
+    if (machine->firmware || machine->kernel_filename) {
+        error_report("pentax: the board boots from its NAND (nand-image=), "
+                     "not -bios or -kernel");
         exit(1);
     }
-    if (load_image_targphys(machine->firmware, PENTAX_DDR_BASE, 32 * MiB,
-                            &error_fatal) < 0) {
-        exit(1);
-    }
+    pentax_nand_boot();
 }
 
 static char *pentax_get_log(Object *obj, Error **errp)
