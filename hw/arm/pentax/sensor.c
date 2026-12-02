@@ -2147,26 +2147,55 @@ static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
  * 20 ms of host time), so a tilted or turned face gets a candidate every
  * fourth search; all five per search if the library's tracks need more.
  */
+/*
+ * A search is a function of the Y, its size, the step count, the two
+ * stages' weaks and phase & 7 alone. A still scene (the colour bars, a
+ * DNG) gives the same Y frame after frame, so keep each phase's last
+ * candidates and reuse them while all of that is unchanged.
+ */
+typedef struct {
+    uint8_t *y;
+    uint32_t w, h, nsteps;
+    int nw[2];
+    PentaxFdWeak wk[2][PENTAX_FD_NW];
+    PentaxFdCand c[PENTAX_FD_NC];
+    int nc;
+} PentaxFdMemo;
+
 static void pentax_ahip_detect(uint32_t nsteps)
 {
     static const struct { int pose, cls; double roll; bool mir; } ps[4] = {
         { 9, 0, 30, false }, { 8, 0, -30, false },
         { 16, 1, 0, false }, { 17, 1, 0, true },
     };
+    static PentaxFdMemo memo[8];
     uint32_t w = pentax_ahip_yw, h = pentax_ahip_yh, x, y;
-    g_autofree PentaxFdWeak *wk = g_new(PentaxFdWeak, PENTAX_FD_NW);
-    g_autofree uint8_t *t = g_malloc(w * h + 1);
+    g_autofree PentaxFdWeak *wk = g_new0(PentaxFdWeak, PENTAX_FD_NW);
+    g_autofree PentaxFdWeak *wk2 = g_new0(PentaxFdWeak, PENTAX_FD_NW);
+    g_autofree uint8_t *t = NULL;
     static PentaxFdCand c[PENTAX_FD_NC];
     static unsigned phase;
-    int nc = 0, i, j, nw, e = phase & 3;
+    int nc = 0, i, j, nw, nw2, e = phase & 3;
     double cs = cos(ps[e].roll * M_PI / 180), sn = sin(ps[e].roll * M_PI / 180);
+    PentaxFdMemo *fm = &memo[phase & 7];
 
     nw = w ? pentax_fd_load(pentax_body->fd_stages[0], wk) : 0;
     if (!nw) {
         return;
     }
+    nw2 = pentax_fd_load(pentax_body->fd_stages[ps[e].cls], wk2);
+    if (fm->y && fm->w == w && fm->h == h && fm->nsteps == nsteps &&
+        fm->nw[0] == nw && fm->nw[1] == nw2 &&
+        !memcmp(fm->wk[0], wk, nw * sizeof(*wk)) &&
+        !memcmp(fm->wk[1], wk2, nw2 * sizeof(*wk2)) &&
+        !memcmp(fm->y, pentax_ahip_y, w * h)) {
+        nc = fm->nc;
+        memcpy(c, fm->c, nc * sizeof(c[0]));
+        goto found;
+    }
     pentax_fd_scan(pentax_ahip_y, w, h, wk, nw, nsteps, phase & 1, 0, 0,
                    false, c, &nc);
+    t = g_malloc(w * h + 1);
     for (y = 0; y < h; y++) {           /* the Y as the extra pose sees it */
         for (x = 0; x < w; x++) {
             double u = x - w / 2.0, v = y - h / 2.0;
@@ -2180,11 +2209,22 @@ static void pentax_ahip_detect(uint32_t nsteps)
                            pentax_ahip_y[sy * w + sx];
         }
     }
-    nw = pentax_fd_load(pentax_body->fd_stages[ps[e].cls], wk);
-    if (nw) {
-        pentax_fd_scan(t, w, h, wk, nw, nsteps, phase >> 2 & 1, ps[e].pose,
+    if (nw2) {
+        pentax_fd_scan(t, w, h, wk2, nw2, nsteps, phase >> 2 & 1, ps[e].pose,
                        ps[e].roll, ps[e].mir, c, &nc);
     }
+    fm->y = g_realloc(fm->y, w * h);
+    memcpy(fm->y, pentax_ahip_y, w * h);
+    fm->w = w;
+    fm->h = h;
+    fm->nsteps = nsteps;
+    fm->nw[0] = nw;
+    fm->nw[1] = nw2;
+    memcpy(fm->wk[0], wk, nw * sizeof(*wk));
+    memcpy(fm->wk[1], wk2, nw2 * sizeof(*wk2));
+    memcpy(fm->c, c, nc * sizeof(c[0]));
+    fm->nc = nc;
+found:
     phase++;
     /* best first, one per face: the library clusters overlapping ones */
     qsort(c, nc, sizeof(c[0]), pentax_fd_cmp);
