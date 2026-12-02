@@ -24,19 +24,17 @@
  *    0x40262448); the task posts drive events 0x400007 / 0x400008 to the
  *    listener FUN_40261a68 (r0 = this, r1 = event, r2 = arg), which sets
  *    the flag 0x100 / 0x200 the caller waits for.
- * 5. Still capture (Space in viewfinder mode). The K-1 II's drive task runs
- *    the mirror up and down on drive.c's motors and posts 0x400001 /
- *    0x400002 itself; it also ends the sequence (the shared release phase
+ * 5. Still capture (Space in viewfinder mode): KP only (below). The K-1
+ *    II's drive task runs the whole sequence on the board's models: the
+ *    mirror up and down on drive.c's motors, the exposure on its curtain
+ *    timer (reload timer ch0, 27 MHz / 4: 0xCDC0 counts at 1/125 s),
+ *    CaptureBayer's two waits (0x400005 / 0x400018 from the drive tick
+ *    FUN_40577a34), and the sequence end (the shared release phase
  *    0x0120FC01 to 6, then 0 and "Sequence request" 0x71 with 0 to A,
- *    FUN_4057F8A8 / FUN_40579890), which image A's AF waits for. What is
- *    still posted instead of driven (listener FUN_40261a68, r0 = this
- *    saved at PermitExposure's entry 0x40262040):
- *      PermitExposure's request FUN_4057beb8   -> 0x400004
- *      CaptureBayer waits (FUN_4067b8f0) at lr 0x4038a82c -> 0x400005,
- *      at lr 0x4038a8ec -> 0x400018 (the listener returns past the wait;
- *      the drive tick FUN_40577a34 posts both once the exposure request
- *      has run, +0x538 / +0x3d5).
- *    Also: ReleaseCheck FUN_402bd9b8 (r4 = this) gets its gate byte +0xf0
+ *    FUN_4057F8A8 / FUN_40579890), which image A's AF waits for; it posts
+ *    every drive event (listener FUN_40261a68) itself.
+ *    Release gate, both bodies: K-1 II ReleaseCheck FUN_402bd9b8 (r4 =
+ *    this) gets its gate byte +0xf0
  *    cleared at 0x402bdb14 while A has no AF, so it takes the release path
  *    (f1 | f0 != 1; copied from A's CpuCoreState, FUN_402be248: f0 = state
  *    bit 0x21, byte 4 bit 7; f1 = bit 0x26, set in live view, where the
@@ -57,8 +55,7 @@
  *    keys until the sequence ends; A then clears +0xf6 and replies 0x71
  *    (FUN_40092004). Image A's AF (af=1) waits for phase 6 to end its own
  *    release sequence (AfAccessor +0x109 / +0x10D, FUN_4003D06C).
- *    ponytail: the exposure completes instantly; upgrade with the shutter
- *    magnets and the drive task's exposure timing (FUN_4057beb8).
+ *    ponytail: the release gate is forced while A has no AF (af=0).
  * 6. (gone) No auto power off: TriggerShutDown 0x404B41B0 returned at once
  *    for cause 1; the same first-boot setup sets Auto Power Off = Off.
  * 7. Exposure report, to the board's mechanism mock 0x1F000000 (sensor.c,
@@ -141,9 +138,8 @@ enum { SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP,
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { [EXPO] = 0x4057beb8, [WAIT] = 0x4067b8f0, 0x402bdb14,
-      [PEXP] = 0x40262040,
-      0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
+    { [RGATE] = 0x402bdb14,
+      [CAPT] = 0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
     { [SHO] = 0x40355690, [SHO_B] = 0x40355718,
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
@@ -165,9 +161,8 @@ static const char *const fnname[NFN] = {
     "PMUP", "PEXP", "CAPT", "LVAE", "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
-    { [EXPO] = 0x723e63b3, [WAIT] = 0x4e332c0a, 0x00b3fa9d,
-      [PEXP] = 0xd65e6655,
-      0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664 },
+    { [RGATE] = 0x00b3fa9d,
+      [CAPT] = 0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664 },
     { 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
       0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
       0xd65e6655, 0xc5668372, 0xede1d0d1, 0xbc27c260, 0xbc27c260,
@@ -184,7 +179,7 @@ static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
 static const struct {
     uint32_t relcb, cb_lr[2], tv, av, aecfg, aeav;
 } mdls[2] = {
-    { 0x40261a68, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10, 0x08, 0x88 },
+    { 0, { 0 }, 0x0c, 0x10, 0x08, 0x88 },  /* K-1 II: no drive hooks */
     { 0x40354e1c, { 0x40934938, 0x40934a2c }, 0x44, 0x48, 0x0c, 0x84 },
 };
 static const uint64_t *fnpc = fnpcs[0];

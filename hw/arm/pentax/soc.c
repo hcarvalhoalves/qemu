@@ -23,9 +23,14 @@
  * when two reports in a row carry it).
  * A FUN_4001e070/FUN_4001e08c read ch6 (+0x64) as a free-running timebase
  * with timeout = ms * 27000 (constant 0x6978 verified) => 27 MHz (likely).
- * ponytail: every channel counts down on the virtual clock;
- * reload ignored for the count; interrupts only on the channels the body
- * lists (below).
+ * Count source (ctrl bits 11-10, CSL): 0 is 27 MHz, 1 / 4 and 2 / 32 (INF,
+ * from K-1 II B's loads: FUN_4035D790 writes ctrl 0x1002 and us x 27,
+ * FUN_4035D848 0x1802 and ms x 843.5, and the drive task's curtain timer
+ * at 1/125 s ctrl 0x1402 and 0xCDC0, 7.8 ms at 27 MHz / 4); 3 counts
+ * events (below).
+ * ponytail: every channel counts down on the virtual clock at its count
+ * source's rate; reload ignored for the count; interrupts only on the
+ * channels the body lists (below).
  * PENTAX_TMR_HZ is the calibration knob.
  * Two reads never return the same value: TCG can run the code between two
  * reads within one 37 ns tick, and A's elapsed time (FUN_400298F0, ts - now
@@ -34,23 +39,33 @@
  */
 #define PENTAX_TMR_HZ 27000000ULL
 
-static uint32_t pentax_tmr_count(void)
+/* the count source's divider of a channel's ctrl (CSL 3 counts events) */
+static unsigned pentax_tmr_div(uint32_t ctrl)
 {
-    static uint32_t last;
-    uint32_t v = ~(uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                                     PENTAX_TMR_HZ, NANOSECONDS_PER_SECOND);
+    static const uint8_t div[4] = { 1, 4, 32, 1 };
 
-    if ((int32_t)(v - last) >= 0) {
-        v = last - 1;                   /* down counter: one tick at least */
+    return div[ctrl >> 10 & 3];
+}
+
+static uint32_t pentax_tmr_count(int ch, uint32_t ctrl)
+{
+    static uint32_t last[10];
+    uint32_t v = ~(uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                     PENTAX_TMR_HZ,
+                                     NANOSECONDS_PER_SECOND *
+                                     (uint64_t)pentax_tmr_div(ctrl));
+
+    if ((int32_t)(v - last[ch]) >= 0) {
+        v = last[ch] - 1;               /* down counter: one tick at least */
     }
-    return last = v;
+    return last[ch] = v;
 }
 
 /*
  * Reload-timer underflow interrupts, GIC 0x80 + channel, only on the
  * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2)
  * and INTE, then writes UF = 0, which drops the line
- * here. ponytail: prescaler ignored ((reload + 1) ticks of PENTAX_TMR_HZ).
+ * here, (reload + 1) counts after the start.
  * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2, the AF
  * motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
  * AfMotor OnInterrupt FUN_40051634; af.c).
@@ -66,7 +81,8 @@ static bool pentax_tmr_uf[10];            /* UF latch */
 
 static int64_t pentax_tmr_period(uint8_t *mem, int ch)
 {
-    return muldiv64((uint32_t)ldl_le_p(mem + ch * 16 + 8) + 1ULL,
+    return muldiv64(((uint32_t)ldl_le_p(mem + ch * 16 + 8) + 1ULL) *
+                    pentax_tmr_div(ldl_le_p(mem + ch * 16)),
                     NANOSECONDS_PER_SECOND, PENTAX_TMR_HZ);
 }
 
@@ -112,10 +128,8 @@ void pentax_tmr_pulse(int ch, unsigned n)
 
 static void pentax_tmr_arm(int ch)
 {
-    uint64_t n = (uint32_t)ldl_le_p(pentax_tmr_mem + ch * 16 + 8) + 1ULL;
-
     timer_mod(pentax_tmr_t[ch], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              muldiv64(n, NANOSECONDS_PER_SECOND, PENTAX_TMR_HZ));
+              pentax_tmr_period(pentax_tmr_mem, ch));
 }
 
 static void pentax_tmr_fire(void *opaque)
@@ -696,8 +710,9 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
             if (pentax_tmr_evmode(ch)) {
                 pentax_af_motor();
             }
-            *val = pentax_tmr_evmode(ch) ? pentax_tmr_ev[ch]
-                                         : pentax_tmr_count();
+            *val = pentax_tmr_evmode(ch) ? pentax_tmr_ev[ch] :
+                   pentax_tmr_count(ch, pentax_tmr_mem ?
+                                    ldl_le_p(pentax_tmr_mem + ch * 16) : 0);
             return true;
         }
     }
