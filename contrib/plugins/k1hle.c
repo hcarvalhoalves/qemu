@@ -123,8 +123,8 @@
  *    The LV still's shutter close FUN_40355838 waits for the power hold
  *    (FUN_4070c868, item 4): A's power hold, on from LV entry
  *    ("PH OFF->ON"), so it needs no hook.
- *    The DspState wait (flag 0x1000, lr 0x40635518 in
- *    FUN_40741154) gets the 1 ms timeout. (Gone: SRDT, which made the
+ *    (Gone: the DspState wait's 1 ms timeout, flag 0x1000 at lr
+ *    0x40635518: the flag comes without it. Gone: SRDT, which made the
  *    SRIC date formatter of Exif tag 0x241, KP FUN_405ee970 / K-1 II
  *    FUN_4050f76c, return at once; the board's SRIC now sends the
  *    version record it formats, io.c.)
@@ -193,18 +193,16 @@ static const uint32_t fnsum[2][NFN + 5] = {
 static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
 /*
  * Per-firmware constants: ReleaseService drive-event listener (this, event,
- * arg); the WAIT hook's callers: DspState (lr gets a
- * 1 ms timeout; KP only, see job 5) and CaptureBayer's two drive waits
+ * arg); the WAIT hook's callers: CaptureBayer's two drive waits
  * (0x400005, 0x400018);
  * the Tv and Av bytes in CaptureBayer's recipe and the LV AE's cfg pointer
  * and lens Av (job 7).
  */
 static const struct {
-    uint32_t relcb, dsp_lr, cb_lr[2], tv, av, aecfg, aeav;
+    uint32_t relcb, cb_lr[2], tv, av, aecfg, aeav;
 } mdls[2] = {
-    { 0x40261a68, 0, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10, 0x08, 0x88 },
-    { 0x40354e1c, 0x40635518, { 0x40934938, 0x40934a2c }, 0x44, 0x48,
-      0x0c, 0x84 },
+    { 0x40261a68, { 0x4038a82c, 0x4038a8ec }, 0x0c, 0x10, 0x08, 0x88 },
+    { 0x40354e1c, { 0x40934938, 0x40934a2c }, 0x44, 0x48, 0x0c, 0x84 },
 };
 static const uint64_t *fnpc = fnpcs[0];
 static int mdl;
@@ -355,10 +353,6 @@ static void hit(unsigned int vcpu, void *ud)
             "k1hle: still exposure %u us F%.1f ISO %u\n", m[0], m[1] / 100.0,
             m[2]);
         qemu_plugin_outs(s);
-        return;
-    }
-    if (fn == WAIT && rd(4) == mdls[mdl].dsp_lr) {
-        wr(3, 1);                           /* DspState: 1 ms, not forever */
         return;
     }
     if (fn == WAIT && rd(4) != mdls[mdl].cb_lr[0] &&
