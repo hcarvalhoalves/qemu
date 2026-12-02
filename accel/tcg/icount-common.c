@@ -232,7 +232,7 @@ int64_t icount_round(int64_t count)
 static void icount_warp_rt(void)
 {
     unsigned seq;
-    int64_t warp_start;
+    int64_t warp_start, deadline;
 
     /*
      * The icount_warp_timer is rescheduled soon after vm_clock_warp_start
@@ -246,6 +246,15 @@ static void icount_warp_rt(void)
     if (warp_start == -1) {
         return;
     }
+
+    /*
+     * The warp stands for the guest sleeping until its next timer, so it
+     * ends there: a vCPU thread that wakes late (a loaded host) must not
+     * carry the clock past deadlines, where every timer in between would
+     * fire at the same instant and the guest's own wake-ups lose their order.
+     */
+    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                          ~QEMU_TIMER_ATTR_EXTERNAL);
 
     seqlock_write_lock(&timers_state.vm_clock_seqlock,
                        &timers_state.vm_clock_lock);
@@ -268,6 +277,9 @@ static void icount_warp_rt(void)
                 delta = 0;
             }
             warp_delta = MIN(warp_delta, delta);
+        }
+        if (deadline >= 0) {
+            warp_delta = MIN(warp_delta, deadline);
         }
         qatomic_set(&timers_state.qemu_icount_bias,
                     timers_state.qemu_icount_bias + warp_delta);

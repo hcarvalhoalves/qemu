@@ -1452,16 +1452,15 @@ static void pentax_aewd_frame(void)
 
 /*
  * A unit end that comes more than 5 ms late is moved to 10 ms from now:
- * the virtual clock jumped over the guest (with -icount's sleep, an idle
- * guest's clock warps by the host time until the vCPU thread wakes, so a
- * loaded host overshoots every deadline in between; with icount off, a
- * descheduled vCPU thread), and the guest must first run what came due in
- * the jump (seen: a 55 ms late LV unit end with QEMU stopped 120 ms).
+ * the virtual clock jumped over the guest (with icount off, a descheduled
+ * vCPU thread), and the guest must first run what came due in the jump
+ * (seen: a 55 ms late LV unit end with QEMU stopped 120 ms, under -icount's
+ * sleep before its warps stopped at the next deadline; icount-common.c).
  * INF: the cause of the KP's m_PpuObReadComp assertion under host load
  * (CaptureBayerService.cpp:3171, no file): a readout end in the same jump
  * as CaptureWorkerService's 30 ms sleep, before that task reads the PPU's
- * OB (register 0x50, FUN_405dff78); not reproduced. With sleep=off a
- * unit ends on time, so exact replays are unchanged.
+ * OB (register 0x50, FUN_405dff78); not reproduced. Under -icount a unit
+ * now always ends on time, so this never fires there.
  * ponytail: a fixed grace; a real dependency (the end after the OB read)
  * if 10 ms of guest time ever is not enough.
  */
