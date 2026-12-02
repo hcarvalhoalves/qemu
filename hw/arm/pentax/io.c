@@ -93,7 +93,8 @@
  * transaction's first 1024 bytes are the block (extra DMA bytes dropped),
  * written to a modelled 128 KiB flash at its end; verify answers 0xF0 when a
  * whole block in range was written; the sum is read back from that flash. A
- * pulse on Mtos2 restarts the block. Stom2 follows Mtos2 through the
+ * pulse on Mtos2 restarts the block and is logged (B logs no retry, yet
+ * any one fails its step). Stom2 follows Mtos2 through the
  * aperture ack (pentax_ap_start: it rises with bit 7 and drops at a read 2
  * ms later). The window of block 127 ending (Mtos low) leaves the boot
  * loader: the MCU runs the new image and talks frames again (no new start-up
@@ -110,6 +111,7 @@ static struct {
     /* boot loader (firmware update) */
     bool fwup_req, fwup;
     unsigned step, n, blk, nblk;    /* transaction, bytes, block, written */
+    unsigned nretry;                /* Mtos2 pulses: any one fails B's step */
     uint8_t blkbuf[1024];
     uint8_t flash[PENTAX_MCU_FLASH];
 } pentax_mcu;
@@ -351,8 +353,9 @@ static void pentax_mcu_fwup_done(void)
                                                      PENTAX_MCU_FLASH);
 
     qemu_log("pentax-mcu: %.3f s firmware update done, %u blocks written, "
-             "flash sha256 %s\n",
-             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, pentax_mcu.nblk, h);
+             "%u retries, flash sha256 %s\n",
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, pentax_mcu.nblk,
+             pentax_mcu.nretry, h);
     pentax_mcu.fwup = false;
 }
 
@@ -571,6 +574,14 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
         if ((~old & new) & 0xC0) {      /* Mtos: next block; Mtos2: retry */
             pentax_mcu.step = pentax_mcu.n = pentax_mcu.pos = 0;
         }
+        if ((~old & new) & 0x80) {
+            /* B logs nothing here, but a retry fails its sub-MCU step */
+            pentax_mcu.nretry++;
+            qemu_log("pentax-mcu: %.3f s firmware update block %u retry "
+                     "(Mtos2)\n",
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                     pentax_mcu.blk);
+        }
         if ((~old & new) & 0x20) {      /* Mshs rose: busy */
             pentax_mcu_sshs(false);
         }
@@ -589,7 +600,7 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
         /* "prepare ui" after the request: the boot loader takes over */
         pentax_mcu.fwup_req = false;
         pentax_mcu.fwup = true;
-        pentax_mcu.nblk = pentax_mcu.blk = 0;
+        pentax_mcu.nblk = pentax_mcu.blk = pentax_mcu.nretry = 0;
         pentax_mcu_sshs(false);
         return;
     }
