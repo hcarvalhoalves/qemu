@@ -70,6 +70,11 @@ int64_t icount_round(int64_t count);
 
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);
+/*
+ * True while the round-robin vCPU thread waits, under the BQL, with every
+ * vCPU idle: only then may a sleep=off warp run outside that thread.
+ */
+extern bool icount_vcpu_waiting;
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 

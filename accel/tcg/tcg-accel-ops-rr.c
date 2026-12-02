@@ -111,7 +111,9 @@ static void rr_wait_io_event(void)
 
     while (all_cpu_threads_idle()) {
         rr_stop_kick_timer();
+        qatomic_set(&icount_vcpu_waiting, true);
         qemu_cond_wait_bql(first_cpu->halt_cond);
+        qatomic_set(&icount_vcpu_waiting, false);
     }
 
     rr_start_kick_timer();

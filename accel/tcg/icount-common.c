@@ -45,6 +45,7 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
+bool icount_vcpu_waiting;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
 
@@ -311,6 +312,17 @@ void icount_start_warp_timer(void)
 
         if (qtest_enabled()) {
             /* When testing, qtest commands advance icount.  */
+            return;
+        }
+
+        /*
+         * A vCPU halted by WFI is idle before its thread has added the
+         * slice's instructions to qemu_icount (icount_process_data), so a
+         * sleep=off warp from another thread then would overshoot the
+         * deadline by them, depending on host timing. Warp only while the
+         * vCPU thread waits; it wakes the main loop before it does.
+         */
+        if (!icount_sleep && !qatomic_read(&icount_vcpu_waiting)) {
             return;
         }
 
