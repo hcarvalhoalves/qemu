@@ -135,6 +135,12 @@ void page_table_config_init(void);
 
 #ifndef CONFIG_USER_ONLY
 G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
+bool tb_io_insn_ends_tb(const TranslationBlock *tb, vaddr pc);
+#else
+static inline bool tb_io_insn_ends_tb(const TranslationBlock *tb, vaddr pc)
+{
+    return false;
+}
 #endif /* CONFIG_USER_ONLY */
 
 void tb_phys_invalidate(TranslationBlock *tb, tb_page_addr_t page_addr);

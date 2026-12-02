@@ -568,6 +568,47 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
 
 #ifndef CONFIG_USER_ONLY
 /*
+ * Physical addresses of the instructions that did device I/O in the
+ * middle of a TB under icount.  Without it, each such TB is rewound and
+ * its I/O instruction re-executed alone every time it runs: a guest
+ * polling a device register paid that on every read.  With icount the
+ * vCPUs run in one thread, so the set needs no lock.
+ */
+static GHashTable *io_insns;
+
+static tb_page_addr_t tb_insn_phys(const TranslationBlock *tb, vaddr pc)
+{
+    tb_page_addr_t p0 = tb_page_addr0(tb), p1 = tb_page_addr1(tb);
+    vaddr off = pc & ~TARGET_PAGE_MASK;
+
+    if (p0 == -1) {
+        return -1;
+    }
+    if (off >= (p0 & ~TARGET_PAGE_MASK)) {
+        return (p0 & TARGET_PAGE_MASK) | off;
+    }
+    return p1 == -1 ? -1 : (p1 & TARGET_PAGE_MASK) | off;
+}
+
+/*
+ * Should the translator end @tb after its instruction at @pc?  Only
+ * under icount: TB boundaries are where interrupts are taken, and the
+ * rewind below already ends the I/O instruction's TB there, so ending
+ * it at translation time changes nothing the guest sees.
+ */
+bool tb_io_insn_ends_tb(const TranslationBlock *tb, vaddr pc)
+{
+    tb_page_addr_t phys;
+
+    if (!io_insns || !(tb_cflags(tb) & CF_USE_ICOUNT)) {
+        return false;
+    }
+    phys = tb_insn_phys(tb, pc);
+    return phys != -1 &&
+           g_hash_table_contains(io_insns, (gpointer)(uintptr_t)phys);
+}
+
+/*
  * In deterministic execution mode, instructions doing device I/Os
  * must be at the end of the TB.
  *
@@ -585,6 +626,23 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
                   (void *)retaddr);
     }
     cpu_restore_state_from_tb(cpu, tb, retaddr);
+
+    /*
+     * Remember the I/O instruction and drop this TB: its next
+     * translation ends after that instruction (tb_io_insn_ends_tb).
+     */
+    if (tb_page_addr0(tb) != -1) {
+        tb_page_addr_t phys = tb_insn_phys(tb, cpu->cc->get_pc(cpu));
+
+        if (phys != -1) {
+            if (!io_insns) {
+                io_insns = g_hash_table_new(NULL, NULL);
+            }
+            g_hash_table_add(io_insns, (gpointer)(uintptr_t)phys);
+            qemu_thread_jit_write();
+            tb_phys_invalidate(tb, -1);
+        }
+    }
 
     /*
      * Some guests must re-execute the branch when re-executing a delay
