@@ -118,8 +118,18 @@
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
+ * first-boot=skip (opt-in, for tests on a new NAND; off by default): the
+ *    old jobs 3 and 6 come back so a camera that never ran its first-boot
+ *    setup starts in mode 1 and stays on. MARK writes 0xA55A5AA5 into the
+ *    three CUserDataInfo first-boot flags, [[this + 0xa0] + 0xc] + 0x20 /
+ *    0x24 / 0x38 as their getters (FUN_4065DA68 ...) read them, on every
+ *    entry to the startup mode select (K-1 II FUN_40460BF0, KP 0x404998EC);
+ *    APO returns at once from TriggerShutDown (K-1 II 0x404B41B0, KP
+ *    0x404A8290) for cause 1, auto power off. ponytail: RAM copy only, as
+ *    before, so nothing of it is saved: the setting holds for the runs that
+ *    pass the option; the launcher's FIRST_BOOT=skip passes it.
  * Args: model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching
- *       the machine (-M pentax-k1ii / pentax-kp).
+ *       the machine (-M pentax-k1ii / pentax-kp); first-boot=skip.
  * Build: see prime-iv/emulator/EMULATION.md. SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <glib.h>
@@ -239,6 +249,46 @@ static void wrm(uint32_t a, const void *p, size_t n)
 
     g_byte_array_append(b, p, n);
     qemu_plugin_write_memory_vaddr(a, b);
+}
+
+/* first-boot=skip: [model][0] mode select (MARK), [1] TriggerShutDown (APO) */
+static const uint64_t fbpc[2][2] = {
+    { 0x40460bf0, 0x404b41b0 }, { 0x404998ec, 0x404a8290 },
+};
+static bool fbskip;
+enum { FB_MARK = 0x100, FB_APO };
+
+static void fb_hit(unsigned int vcpu, void *ud)
+{
+    if (GPOINTER_TO_INT(ud) == FB_APO) {
+        static bool said;
+        uint32_t lr = rd(4);
+
+        if (rd(1) != 1) {
+            return;                 /* other causes still shut down */
+        }
+        if (!said) {
+            said = true;
+            qemu_plugin_outs("k1hle: first-boot=skip: auto power off skipped\n");
+        }
+        wr(0, 0);                   /* return 0 to the caller */
+        if (lr & 1) {
+            wr(5, rd(5) | 0x20);
+        }
+        qemu_plugin_set_pc(lr & ~1u);
+    } else {
+        /* obj = [[this + 0xa0] + 0xc], as the flag getters reach it */
+        uint32_t obj = rdm(rdm(rd(0) + 0xa0) + 0xc);
+        static const uint32_t off[] = { 0x20, 0x24, 0x38 };
+        uint32_t v = 0xa55a5aa5;
+
+        if (obj < 0x40000000 || obj >= 0x80000000) {
+            return;     /* chain not set up (rdm gives 0 on a fault): skip */
+        }
+        for (int i = 0; i < 3; i++) {
+            wrm(obj + off[i], &v, 4);
+        }
+    }
 }
 
 static void hit(unsigned int vcpu, void *ud)
@@ -411,6 +461,13 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
                     insn, hit, QEMU_PLUGIN_CB_RW_REGS_PC, GINT_TO_POINTER(f));
             }
         }
+        for (int k = 0; fbskip && k < 2; k++) {
+            if (va == fbpc[mdl][k]) {
+                qemu_plugin_register_vcpu_insn_exec_cb(
+                    insn, fb_hit, QEMU_PLUGIN_CB_RW_REGS_PC,
+                    GINT_TO_POINTER(FB_MARK + k));
+            }
+        }
         for (size_t k = 0; k < G_N_ELEMENTS(mdn[0].ret); k++) {
             if (va == mdn[mdl].ret[k]) {
                 guard(NFN + k, va);
@@ -446,6 +503,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             fnpc = fnpcs[mdl = 0];
         } else if (!strcmp(argv[i], "model=kp")) {
             fnpc = fnpcs[mdl = 1];
+        } else if (!strcmp(argv[i], "first-boot=skip")) {
+            fbskip = true;
         } else {
             fprintf(stderr, "k1hle: bad arg %s\n", argv[i]);
             return -1;
