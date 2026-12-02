@@ -607,14 +607,31 @@ void pmu_op_finish(CPUARMState *env)
     }
 }
 
+/*
+ * With PMCR.E and MDCR_EL2.HPME clear no counter runs at any EL, and an
+ * exception level change cannot set them, so skip the per-exception
+ * update.  The deltas it would refresh are refreshed by the pmu_op_start()
+ * of the register write that enables counting.
+ */
+static bool pmu_all_disabled(CPUARMState *env)
+{
+    return !(env->cp15.c9_pmcr & PMCRE) &&
+           !(arm_feature(env, ARM_FEATURE_EL2) &&
+             (env->cp15.mdcr_el2 & MDCR_HPME));
+}
+
 void pmu_pre_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_start(&cpu->env);
+    if (!pmu_all_disabled(&cpu->env)) {
+        pmu_op_start(&cpu->env);
+    }
 }
 
 void pmu_post_el_change(ARMCPU *cpu, void *ignored)
 {
-    pmu_op_finish(&cpu->env);
+    if (!pmu_all_disabled(&cpu->env)) {
+        pmu_op_finish(&cpu->env);
+    }
 }
 
 void arm_pmu_timer_cb(void *opaque)
