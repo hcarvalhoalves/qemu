@@ -145,7 +145,15 @@ void qemu_clock_notify(QEMUClockType type)
     QEMUTimerList *timer_list;
     QEMUClock *clock = qemu_clock_ptr(type);
     QLIST_FOREACH(timer_list, &clock->timerlists, list) {
-        timerlist_notify(timer_list);
+        /*
+         * A list without timers has no deadline to recompute. Under icount
+         * this runs at every virtual-clock deadline, and waking an idle
+         * AioContext (the main loop's) each time costs a write and a BQL
+         * hand-off.
+         */
+        if (timerlist_has_timers(timer_list)) {
+            timerlist_notify(timer_list);
+        }
     }
 }
 
