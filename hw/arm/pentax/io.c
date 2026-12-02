@@ -64,13 +64,54 @@
  * in a boot plus LV.
  * ponytail: instant MCU; byte mode (block size 1, FUN_402926f0 first branch)
  * is not modelled (B picks 16-byte blocks before the handshake).
+ *
+ * Firmware update (the sub-MCU's own flash; FACT from B, KP 1.31 0x405F840C
+ * / K-1 II FUN_405174e4, sender KP 0x405F617C / FUN_405152f4, traced):
+ *  1. CpuInstruction 0x7F FirmwareUpdateRequest, frame [7F 00 k ...],
+ *     k = 2 user update, 1 factory modes, 0 none (FUN_4051589c,
+ *     FUN_402dc430; B waits 2 s for the 0x7F reply).
+ *  2. "prepare ui": Mtos high, wait Stom high, 100 ms, Mtos low, wait Stom
+ *     low; then `udpating cpu fw...`, the Sshs interrupt is disabled
+ *     (FUN_40292c70) and B sleeps 500 ms.
+ *  3. Blocks 0..127 of the decoded 0x20000-byte image: Mtos high + wait
+ *     Stom high ("process block"); then up to 3 tries of four Mshs
+ *     transactions, each: write DR, wait Sshs high (100 ms, else status
+ *     1), Mshs high, wait the byte or the DMA (status 3 / 8), wait Sshs
+ *     low (status 2), Mshs low (CpuCom FUN_4029298c / FUN_40292b40):
+ *       [blockno] (reply ignored), the 1 KiB block by HDMAC1 (soc.c,
+ *       0x401 bytes go out), [00] -> 0xF0 = verified (anything else is
+ *       only logged: `verifiy cmd com : receive cmd %02x`), [00] -> the
+ *       8-bit sum, compared with B's sum of its 1 KiB. A mismatch pulses
+ *       Mtos2 (0xD000202C bit 7) and waits for Stom2 (EXIU ch 0x16) to
+ *       follow ("notify error", no timeout) and retries; Mtos low + wait
+ *       Stom low end the block. Any retry makes the whole step fail.
+ *  4. No end command: after block 127 B sleeps 1 s and flashes the DSP.
+ * The model (INF where B cannot tell: the real boot loader is not in the
+ * image): after k != 0 the "prepare ui" Mtos fall enters the boot loader (no
+ * start-up frames pushed, as the handshake's Mtos fall would); while Mtos is
+ * high it holds Sshs high when ready (low while Mshs is high); the 2nd
+ * transaction's first 1024 bytes are the block (extra DMA bytes dropped),
+ * written to a modelled 128 KiB flash at its end; verify answers 0xF0 when a
+ * whole block in range was written; the sum is read back from that flash. A
+ * pulse on Mtos2 restarts the block. Stom2 follows Mtos2 through the
+ * aperture ack (pentax_ap_start: it rises with bit 7 and drops at a read 2
+ * ms later). The window of block 127 ending (Mtos low) leaves the boot
+ * loader: the MCU runs the new image and talks frames again (no new start-up
+ * push).
+ * ponytail: the flash lives for one QEMU run (not in the NAND image).
  */
 #define PENTAX_MCU_Q 32
+#define PENTAX_MCU_FLASH 0x20000
 static struct {
     uint8_t q[PENTAX_MCU_Q][16];      /* frames waiting to be clocked out */
     unsigned qh, qn, pos;
     uint8_t rx[16];                 /* frame being received from B */
     bool sshs;
+    /* boot loader (firmware update) */
+    bool fwup_req, fwup;
+    unsigned step, n, blk, nblk;    /* transaction, bytes, block, written */
+    uint8_t blkbuf[1024];
+    uint8_t flash[PENTAX_MCU_FLASH];
 } pentax_mcu;
 
 /* EXIU 0xFFF6F000 (B ExternalInterruptDriver.cpp, 0x402c1a44..0x402c1cc4):
@@ -258,12 +299,73 @@ static void pentax_mcu_info(uint8_t cmd)
     }
 }
 
+/* A boot loader byte: the reply is clocked out as B's byte comes in */
+static uint8_t pentax_mcu_fwup_xfer(uint8_t out)
+{
+    unsigned i;
+    uint8_t sum = 0;
+
+    switch (pentax_mcu.step) {
+    case 0:                                     /* block number */
+        pentax_mcu.blk = out;
+        return 0;
+    case 1:                                     /* block data */
+        if (pentax_mcu.n < sizeof(pentax_mcu.blkbuf)) {
+            pentax_mcu.blkbuf[pentax_mcu.n] = out;
+        }
+        pentax_mcu.n++;
+        return 0;
+    case 2:                                     /* verify */
+        return pentax_mcu.n >= sizeof(pentax_mcu.blkbuf) &&
+               pentax_mcu.blk * 1024 < PENTAX_MCU_FLASH ? 0xF0 : 0;
+    case 3:                                     /* checksum */
+        for (i = 0; i < 1024 && pentax_mcu.blk * 1024 < PENTAX_MCU_FLASH;
+             i++) {
+            sum += pentax_mcu.flash[pentax_mcu.blk * 1024 + i];
+        }
+        return sum;
+    }
+    return 0;
+}
+
+/* Mshs fell: a boot loader transaction ended */
+static void pentax_mcu_fwup_end(void)
+{
+    if (pentax_mcu.step == 1 && pentax_mcu.n >= 1024 &&
+        pentax_mcu.blk * 1024 < PENTAX_MCU_FLASH) {
+        memcpy(pentax_mcu.flash + pentax_mcu.blk * 1024, pentax_mcu.blkbuf,
+               1024);
+        pentax_mcu.nblk++;
+    }
+    if (pentax_mcu.pos) {
+        pentax_mcu.step++;
+    }
+    pentax_mcu.pos = 0;
+}
+
+/* Mtos fell after block 127: the boot loader is done */
+static void pentax_mcu_fwup_done(void)
+{
+    g_autofree char *h = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                                     pentax_mcu.flash,
+                                                     PENTAX_MCU_FLASH);
+
+    qemu_log("pentax-mcu: %.3f s firmware update done, %u blocks written, "
+             "flash sha256 %s\n",
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, pentax_mcu.nblk, h);
+    pentax_mcu.fwup = false;
+}
+
 /* One CSIO byte on MFS ch2 while the SRIC is deselected. */
 uint8_t pentax_mcu_xfer(uint8_t out)
 {
     unsigned p = pentax_mcu.pos;
     uint8_t in = 0;
 
+    if (pentax_mcu.fwup) {
+        pentax_mcu.pos++;
+        return pentax_mcu_fwup_xfer(out);
+    }
     if (p < 16) {
         pentax_mcu.rx[p] = out;
         if (pentax_mcu.qn) {
@@ -465,6 +567,32 @@ static void pentax_lens_aperture(const uint8_t *rx)
 
 static void pentax_mcu_gpio(uint32_t old, uint32_t new)
 {
+    if (pentax_mcu.fwup) {
+        if ((~old & new) & 0xC0) {      /* Mtos: next block; Mtos2: retry */
+            pentax_mcu.step = pentax_mcu.n = pentax_mcu.pos = 0;
+        }
+        if ((~old & new) & 0x20) {      /* Mshs rose: busy */
+            pentax_mcu_sshs(false);
+        }
+        if ((old & ~new) & 0x20) {
+            pentax_mcu_fwup_end();
+        }
+        if ((old & ~new) & 0x40 && pentax_mcu.blk == 127 &&
+            pentax_mcu.step >= 4) {
+            pentax_mcu_fwup_done();
+        }
+        /* ready for the next transaction while the block window is open */
+        pentax_mcu_sshs(pentax_mcu.fwup && (new & 0x60) == 0x40);
+        return;
+    }
+    if ((old & ~new) & 0x40 && pentax_mcu.fwup_req) {
+        /* "prepare ui" after the request: the boot loader takes over */
+        pentax_mcu.fwup_req = false;
+        pentax_mcu.fwup = true;
+        pentax_mcu.nblk = pentax_mcu.blk = 0;
+        pentax_mcu_sshs(false);
+        return;
+    }
     if ((old & ~new) & 0x40) {          /* Mtos fell: handshake done */
         pentax_mcu_info(0x58);
         pentax_mcu_info(0x4E);
@@ -480,6 +608,13 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
                 pentax_mcu.qn--;
             }
             pentax_mcu_info(pentax_mcu.rx[0]);
+            if (pentax_mcu.rx[0] == 0x7F && pentax_mcu.rx[2]) {
+                /* FirmwareUpdateRequest: into the boot loader */
+                qemu_log("pentax-mcu: %.3f s firmware update request %u\n",
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                         pentax_mcu.rx[2]);
+                pentax_mcu.fwup_req = true;
+            }
             if (pentax_mcu.rx[0] == 0x07) {
                 /*
                  * Aperture command 7 also starts the 0xD0002038 b7 ack.

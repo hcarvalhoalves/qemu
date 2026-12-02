@@ -406,6 +406,59 @@ static uint64_t pentax_uart_read(void *opaque, hwaddr addr, unsigned size)
 }
 
 static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size);
+
+/*
+ * MFS ch2 TX on HDMAC1 (0x2C030000, channel n at +0x10 + 0x10 n: CONFA +0,
+ * CONFB +4, SRC +8, DST +0xC). FACT (KP 1.31, the sub-MCU update's block
+ * data, CpuCom FUN_40379118 -> DMA set-up 0x40379090..0x4037910C, traced):
+ * SRC the block, DST 0x2C090024 (ch2 DR), CONFA 0x95000400 (EB, IS 0x15,
+ * TC 0x400), CONFB 0x21080000; then SCR 0x48 / 0x49 (TIE, TXE, no RXE);
+ * B polls CONFA bit 31 (EB) every 10 ms for up to 100 ms (FUN_40292a38,
+ * K-1 II) and logs `cpu fwup blockdata com err : 00030008` if it stays.
+ * INF (FM3-style DMAC, as af.c's ADC channels): CONFB bits 29-28 = 2 is
+ * demand mode (here the MFS TX request, IS 0x15), 27-26 = 0 bytes,
+ * bit 24 a fixed destination, bit 19 the completion interrupt; TC is the
+ * count - 1 (B's other DMA users pass count - 1; this one passes 0x400,
+ * so 0x401 bytes go out). The request runs while ch2 has TXE and TIE: the
+ * channel then empties at once into DR, EB clears and CONFB SS = 5.
+ * ponytail: bytes to ch2's DR only, no IRQ (B polls), instant; other
+ * requests, widths and destinations are left alone.
+ */
+static void pentax_mfs2_dma(void)
+{
+    PentaxUart *u = &pentax_uart[2];
+    int n;
+
+    if ((u->r[1] & 9) != 9 || !pentax_w2c) {
+        return;
+    }
+    for (n = 0; n < 8; n++) {
+        uint8_t *c = pentax_w2c + 0x30010 + 0x10 * n;
+        uint32_t a = ldl_le_p(c), b = ldl_le_p(c + 4);
+        uint32_t len = ((a >> 16 & 0xF) + 1) * ((a & 0xFFFF) + 1);
+        uint32_t src = ldl_le_p(c + 8);
+        g_autofree uint8_t *buf = NULL;
+        uint32_t i;
+
+        if (!(a & 0x80000000) || (a >> 24 & 0x1F) != 0x15 ||
+            (b >> 26 & 3) || ldl_le_p(c + 0xC) != 0x2C090024) {
+            continue;
+        }
+        buf = g_malloc(len);
+        PENTAX_RD(src, buf, len);
+        stl_le_p(c, a & 0x7FFFFFFF);
+        for (i = 0; i < len; i++) {
+            pentax_uart_write(NULL, 2 * 16 + 4, buf[i], 1);
+        }
+        if (!(b & (1u << 25))) {
+            stl_le_p(c + 8, src + len);
+        }
+        stl_le_p(c + 4, (b & ~0x70000u) | 0x50000);
+    }
+}
+
+static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                               unsigned size)
 {
     unsigned i;
@@ -421,6 +474,9 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                 pentax_ppu_txrx();  /* PPU SPI frame ends on TXE|RXE */
             }
             u->r[1] = b & 0x7f; /* UPCL self-clears */
+            if (u == &pentax_uart[2]) {
+                pentax_mfs2_dma();
+            }
             break;
         case 3:
             break;              /* REC (bit7) clears errors; none modelled */
@@ -435,9 +491,11 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                 /*
                  * CSIO: clocks one byte in; ch2 slaves = body sub-MCU or
                  * SRIC. The slave sees every byte; the RX FIFO keeps it
-                 * if there is room and, for the SRIC, SCR.RXE is set (its
-                 * upload is TX only and never reads). ponytail: RXE not
-                 * checked on the other slaves (their drivers unverified).
+                 * if there is room and, on ch2, SCR.RXE is set (the
+                 * SRIC upload and the sub-MCU update's DMA blocks are TX
+                 * only and never read; B's sub-MCU frames and bytes set
+                 * TXE|RXE, SCR 0x43). ponytail: RXE not checked on the
+                 * other channels (their drivers unverified).
                  */
                 bool sric = u == &pentax_uart[2] && !pentax_mcu_selected();
                 uint8_t in =
@@ -450,7 +508,8 @@ static void pentax_uart_write(void *opaque, hwaddr addr, uint64_t val,
                     pentax_m100_xfer(b) :
                     u == &pentax_uart[0] ? pentax_lens_xfer(b) : 0;
 
-                if (u->rx_cnt < 128 && (!sric || u->r[1] & 2)) {
+                if (u->rx_cnt < 128 &&
+                    (u != &pentax_uart[2] || u->r[1] & 2)) {
                     u->rx[(u->rx_head + u->rx_cnt++) % 128] = in;
                 }
             }
@@ -793,6 +852,9 @@ void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
     }
     if (pa >= 0x2C020010 && pa < 0x2C020090 && (pa & 0xF) <= 4) {
         pentax_aud_wr(pa, val);
+    }
+    if (pa >= 0x2C030010 && pa < 0x2C030090 && !(pa & 0xF)) {
+        pentax_mfs2_dma();
     }
 }
 
