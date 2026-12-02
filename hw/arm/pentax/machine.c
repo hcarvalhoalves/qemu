@@ -319,6 +319,15 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
              * (& 0xffffe0ff), which the register file keeps.
              */
             stl_le_p(w->mem + 0x4004, 0x100);
+            /*
+             * RTC (B FUN_402229CC reads it, FUN_40222890 sets it): +0x10
+             * time h << 16 | m << 8 | s, +0x14 date (year - 2000) << 24 |
+             * (month - 1) << 16 | (day - 1) << 8 | weekday. Its backup
+             * battery holds 2018-01-01 00:00:00, a Monday, at every power-on.
+             * ponytail: it does not tick and a set time lasts one run;
+             * upgrade: count virtual seconds and keep the time across runs.
+             */
+            stl_le_p(w->mem + 0x3014, 18 << 24 | 1);
         }
         mr = g_new(MemoryRegion, 1);
         memory_region_init_io(mr, NULL, &pentax_win_ops, w, win[n].name,
