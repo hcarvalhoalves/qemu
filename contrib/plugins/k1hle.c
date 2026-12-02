@@ -1,7 +1,7 @@
 /*
  * k1hle: high-level stand-ins that let the K-1 II firmware reach its GUI on
- * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, five
- * jobs (numbered as they were; jobs 1 and 2 are gone):
+ * the pentax board (see prime-iv/emulator/EMULATION.md). One plugin, three
+ * jobs (numbered as they were; jobs 1, 2, 3 and 6 are gone):
  *
  * 1. (gone) The A: drive is a FAT volume in the NAND image (mknand.py) and
  *    the firmware reads it through its own FTL; the plugin used to serve
@@ -10,11 +10,11 @@
  * 2. (gone) SRIC result OK: the KP's SRIC boots on the board's model (io.c)
  *    as the K-1 II's does; the plugin used to rewrite its NG event 0x11003
  *    to OK 0x11002 at the KP's startup listener 0x404e0088.
- * 3. First-boot markers. 0xA55A5AA5 at 0x429ae0e0/e4/f8 (B: user data) make
- *    the GUI start in mode 1 instead of LanguageSetMode 159. ponytail: written
- *    on every entry to FUN_40460bf0, at [[this + 0xa0] + 0xc] + 0x20/0x24/
- *    0x38 as its getters (FUN_4066fd10..) read them. Upgrade: a B: drive
- *    with user settings.
+ * 3. (gone) First-boot markers: the plugin wrote 0xA55A5AA5 into three
+ *    CUserDataInfo flags (0x429ae0e0/e4/f8) on every entry to FUN_40460bf0,
+ *    so the GUI started in mode 1, not language select. The launcher now
+ *    runs the first-boot setup once on a new NAND (keys/BODY-first-boot.keys)
+ *    and the firmware saves the flags itself at the main-switch-off.
  * 4. Shutter open/close (live view). ReleaseService PermitShutterOpen
  *    FUN_4026232c / PermitShutterClose FUN_402623d0 (r0 = this) set state
  *    +0x3b = 4 / 5 and tail-call the drive request (b 0x4057c12c at
@@ -66,11 +66,8 @@
  *    ponytail: mirror and exposure complete instantly and the release
  *    gate is forced; upgrade with reload-timer IRQs (A's 1 ms tick, which
  *    should clear the gate) plus the encoder inputs.
- * 6. No auto power off. SwitchService's TriggerShutDown 0x404B41B0 (this,
- *    cause) returns at once for cause 1, auto power off (inferred: it comes
- *    about a minute after the last key). Other causes (card door 3,
- *    battery 2) still shut down. ponytail: the firmware retries about
- *    every 0.1 s and each call is skipped; upgrade: stop its timer.
+ * 6. (gone) No auto power off: TriggerShutDown 0x404B41B0 returned at once
+ *    for cause 1; the same first-boot setup sets Auto Power Off = Off.
  * 7. Exposure report, to the board's mechanism mock 0x1F000000 (sensor.c,
  *    u32 words), so the sensor-raw picture follows the shutter and lens the
  *    firmware believes it drove. ponytail: stands in for the shutter
@@ -90,20 +87,18 @@
  *      exposure (FACT), so the lens and the sensor move together; read at
  *      the next run only, the change came about 5 frames after the
  *      compensation and threw the P-mode AE off by up to 3 EV.
- * PENTAX KP 1.31 (model=kp): jobs 3 and 6 at the KP addresses in
- *    fnpcs[1] (mode select 0x404998EC with language mode 148, markers at
- *    0x430ABCDC/E0/F4, TriggerShutDown 0x404A8290), found by matching the
- *    K-1 II code. Job 4, shutter open only: PermitShutterOpen 0x40355690
- *    (state +0x38 = 4, clears flag 0x100) tail-calls the drive request
- *    (b 0x4035b2f4 at 0x40355718, which posts 0x10000000 to the drive task
- *    FUN_4035ae4c); the listener FUN_40354e1c (mdls[1].relcb) maps 0x400007 to
- *    flag 0x100 as on the K-1 II. The KP has no PermitShutterClose wait
- *    (FUN_40355838 calls the close request FUN_4035b3ec directly; its
+ * PENTAX KP 1.31 (model=kp), at the KP addresses in fnpcs[1], found by
+ *    matching the K-1 II code. Job 4, shutter open only: PermitShutterOpen
+ *    0x40355690 (state +0x38 = 4, clears flag 0x100) tail-calls the drive
+ *    request (b 0x4035b2f4 at 0x40355718, which posts 0x10000000 to the drive
+ *    task FUN_4035ae4c); the listener FUN_40354e1c (mdls[1].relcb) maps
+ *    0x400007 to flag 0x100 as on the K-1 II. The KP has no PermitShutterClose
+ *    wait (FUN_40355838 calls the close request FUN_4035b3ec directly; its
  *    listener has no 0x400008 case), so SHC stays off. These hooks only run
- *    when the board ID (FUN_408f66dc, GPIO 0xD000202C b4/b3, 0xD0002028
- *    b1/b0, io.c) is not 0; the board reads 0x0F, a production KP's (with
- *    board-id=0 LiveViewService and CaptureBayer skip the mechanics,
- *    +0x17e set by FUN_4092ea7c, and none of the KP drive hooks runs).
+ *    when the board ID (FUN_408f66dc, GPIO 0xD000202C b4/b3, 0xD0002028 b1/b0,
+ *    io.c) is not 0; the board reads 0x0F, a production KP's (with board-id=0
+ *    LiveViewService and CaptureBayer skip the mechanics, +0x17e set by
+ *    FUN_4092ea7c, and none of the KP drive hooks runs).
  *    Job 5 (capture), KP, as on the K-1 II: PermitMirrorUp 0x403552e8 /
  *    request FUN_4035b108 -> 0x400001, PermitExposure 0x403554f8 / request
  *    FUN_4035b274 -> 0x400004, PermitMirrorDown 0x403555b0's request
@@ -132,10 +127,8 @@
  *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
  *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
  *    K-1 II's).
- * * Args: markers=0 to disable job 3,
- *       model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching the
- *       machine (-M pentax-k1ii / pentax-kp),
- *       apo=1 to keep the firmware's auto power off.
+ * Args: model=k1 (default, K-1 II 2.51) or model=kp (KP 1.31), matching
+ *       the machine (-M pentax-k1ii / pentax-kp).
  * Build: see prime-iv/emulator/EMULATION.md. SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <glib.h>
@@ -147,21 +140,20 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-enum { MARK, SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP,
-       PEXP, APO, CAPT, LVAE, LVS1, LVS2, NFN };
+enum { SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP,
+       CAPT, LVAE, LVS1, LVS2, NFN };
 /*
  * Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). 0 = not
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0x40460bf0, 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
+    { 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
       0x4057b5dc, 0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0,
-      0x40262040, 0x404b41b0, [CAPT] = 0x40389180,
-      [LVAE] = 0x40235dfc, 0x402369f8, 0x40236b44 },
-    { [MARK] = 0x404998ec, 0x40355690, [SHO_B] = 0x40355718,
+      0x40262040, 0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
+    { [SHO] = 0x40355690, [SHO_B] = 0x40355718,
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
-      [RGATE] = 0x4045f68c, [APO] = 0x404a8290,
+      [RGATE] = 0x4045f68c,
       [SHC] = 0x40355838,
       [CAPT] = 0x40932ca8,
       [LVAE] = 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
@@ -171,23 +163,21 @@ static const uint64_t fnpcs[2][NFN] = {
  * mdn[].ret), checked once when the PC is translated. A firmware or patch
  * that changes them is still hooked, so the plugin warns that the change may
  * be bypassed. The warning prints the sum found, which is how a new hook's
- * entry is filled in. ponytail: only the first 16 bytes; a patch deeper in
- * a function the plugin replaces whole (APO) still goes unseen.
+ * entry is filled in. ponytail: only the first 16 bytes; no hook replaces
+ * a whole function any more.
  */
 static const char *const fnname[NFN] = {
-    "MARK", "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT",
-    "RGATE", "PMUP", "PEXP", "APO", "CAPT", "LVAE", "LVS1", "LVS2",
+    "SHO", "SHC", "SHO_B", "SHC_B", "MUP", "EXPO", "MDN", "WAIT", "RGATE",
+    "PMUP", "PEXP", "CAPT", "LVAE", "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
-    { 0xa5c049a9, 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
+    { 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
       0xedfc5c80, 0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a,
-      0xd65e6655, 0xad1cb1f9, 0x191ec52a, 0x99b95b21,
-      0x3cbfa664, 0x3cbfa664,
+      0xd65e6655, 0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664,
       0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
-    { 0x5fd21233, 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
+    { 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
       0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
-      0xd65e6655, 0xb3953cca, 0xc5668372, 0xede1d0d1,
-      0xbc27c260, 0xbc27c260,
+      0xd65e6655, 0xc5668372, 0xede1d0d1, 0xbc27c260, 0xbc27c260,
       0x281678ff, 0x112dacdb, 0xb5c76a4d, 0x8c537fe6, 0x49f23962 },
 };
 static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
@@ -224,9 +214,6 @@ static const struct {
 #define REL_PHASE 0x0120fc01u
 #define SEQ_SETTLE_MS 10
 static int seq_end;
-/* user-data marker words: K-1 II 0x429ae0e0/e4/f8 = obj + 0x20/0x24/0x38 */
-static const uint32_t marker[] = { 0x20, 0x24, 0x38 };
-static bool markers = true, apo;
 static struct qemu_plugin_register *rg[8];
 static const char *rn[] = { "r0", "r1", "r2", "r3", "lr", "cpsr", "r4", "r8" };
 
@@ -268,17 +255,6 @@ static void wrm(uint32_t a, const void *p, size_t n)
     qemu_plugin_write_memory_vaddr(a, b);
 }
 
-static void ret(uint32_t v)         /* return v from the hooked function */
-{
-    uint32_t lr = rd(4);
-
-    wr(0, v);
-    if (lr & 1) {
-        wr(5, rd(5) | 0x20);
-    }
-    qemu_plugin_set_pc(lr & ~1u);
-}
-
 static void hit(unsigned int vcpu, void *ud)
 {
     int fn = GPOINTER_TO_INT(ud);
@@ -304,18 +280,6 @@ static void hit(unsigned int vcpu, void *ud)
             wrm(rd(6) + 0xf0, &f, 1);
         }
         wrm(rd(6) + 0xf1, &f, 1);
-        return;
-    }
-    if (fn == APO) {
-        static bool said;
-
-        if (r1 == 1) {
-            if (!said) {
-                said = true;
-                qemu_plugin_outs("k1hle: auto power off skipped\n");
-            }
-            ret(0);
-        }
         return;
     }
     if (fn >= CAPT) {
@@ -409,20 +373,6 @@ static void hit(unsigned int vcpu, void *ud)
         wr(2, mdl == 1 && e == 0x400004);
         qemu_plugin_outs(m);
         qemu_plugin_set_pc(mdls[mdl].relcb);
-        return;
-    }
-    if (fn == MARK) {
-        /* obj = [[this + 0xa0] + 0xc], as the getters reach it */
-        uint32_t obj = rdm(rdm(rd(0) + 0xa0) + 0xc);
-
-        if (obj < 0x40000000 || obj >= 0x80000000) {
-            return;     /* chain not set up (rdm gives 0 on a fault): skip */
-        }
-        for (int i = 0; i < 3; i++) {
-            uint32_t v = 0xa55a5aa5;
-            wrm(obj + marker[i], &v, 4);
-        }
-        return;
     }
 }
 
@@ -476,8 +426,7 @@ static void tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         uint64_t va = qemu_plugin_insn_vaddr(insn);
 
         for (int f = 0; f < NFN; f++) {
-            if (fnpc[f] && va == fnpc[f] &&
-                (f != MARK || markers) && (f != APO || !apo)) {
+            if (fnpc[f] && va == fnpc[f]) {
                 guard(f, va);
                 qemu_plugin_register_vcpu_insn_exec_cb(
                     insn, hit, QEMU_PLUGIN_CB_RW_REGS_PC, GINT_TO_POINTER(f));
@@ -514,14 +463,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                                            int argc, char **argv)
 {
     for (int i = 0; i < argc; i++) {
-        if (!strcmp(argv[i], "markers=0")) {
-            markers = false;
-        } else if (!strcmp(argv[i], "model=k1")) {
+        if (!strcmp(argv[i], "model=k1")) {
             fnpc = fnpcs[mdl = 0];
         } else if (!strcmp(argv[i], "model=kp")) {
             fnpc = fnpcs[mdl = 1];
-        } else if (!strcmp(argv[i], "apo=1")) {
-            apo = true;
         } else {
             fprintf(stderr, "k1hle: bad arg %s\n", argv[i]);
             return -1;
