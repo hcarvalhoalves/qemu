@@ -1,7 +1,6 @@
 /*
- * PENTAX PRIME IV board: the release drive, the motors that move the
- * mirror and charge the shutter and their cam switches (PentaxBody.drive:
- * 1 the K-1 Mark II's, 2 the KP's).
+ * PENTAX PRIME IV board: the K-1 Mark II's release drive, the mirror motor
+ * and the shutter-charge motor with their cam switches (PentaxBody.drive).
  *
  * FACT (K-1 II 2.51 image B, ReleaseDriveService FUN_4057fe10 and its
  * helpers; pins dumped from the service's DDIM port and PWM objects):
@@ -36,41 +35,11 @@
  * (states 1, 2), live-view entry (6: both motors up, the mirror stays up),
  * a live-view still (the charge motor only: down, up, down) and exit (7:
  * both down), no run cut.
- *
- * FACT (KP 1.31 image B, its ReleaseDriveService task 0x4035ae4c; objects
- * dumped at the drive start 0x40359e38): one motor, on the K-1 II's mirror
- * channels 0x2C012030 / 0x2C012040 (driver object +0x70; 0x2C012830 is
- * not a motor on the KP), with four switches read on EXIU edges, each
- * edge counted by the switch's own encoder object (+0x28, FUN_403526a0)
- * and re-arming the other of its pair (count 0, or -1 when low,
- * FUN_4035286c): P4.1 (EXIU ch 1, +0x78), P3.7 (ch 11, +0x7C), P6.2 (ch
- * 13, +0x80), P6.1 (ch 12, +0x84). Its drive tick is 1 ms on timer ch4
- * and the curtain timer ch0 interrupts (kp.c). Three runs, parameters
- * from the drive table (+0x30..+0x3A, the same in all three): mirror up
- * (+0x64, FUN_40353174) drives forward, brakes 20 ms at the first P4.1
- * edge and stops at the third; mirror down (+0x68) the same on P3.7; the
- * charge (+0x6C, states FUN_40353a0c..) drives in reverse (0x2C012040
- * PWM'd, 0x2C012030 held low), waits for P6.1 high, then brakes at the
- * first P6.2 edge and stops at the third with a short forward pulse. At
- * rest P4.1 is high and P3.7 and P6.2 low (the start checks 0x4035ab38,
- * 0x40447380); after mirror up B wants P4.1 low and P3.7 high (0x4035a398:
- * P3.7 low means the mirror is already down, P4.1 and P3.7 high a mirror
- * in mid travel). A viewfinder still is mirror up and down; a live-view
- * still runs the charge twice; live-view entry and exit are a mirror up
- * and down.
- * INF: so the KP's mirror cam is the K-1 II's with three counted edges a
- * run, and reverse drive turns a separate charge cam (one-way clutches):
- * P6.1 falls and rises, then P6.2 toggles four times. Traced runs: three
- * viewfinder stills (af=1 and af=0), live-view entry, a live-view still
- * and exit, with no "SEQUENCE TIMEOUT", "OverRun" or "Mechanical
- * Initialize" message.
- * ponytail: a cam is a list of switch edges in drive units (DrvEdge), the
- * motor a first-order speed (DRV_TAU driving, DRV_TAU_BRAKE braking) with
- * DRV_UPS units per second at full drive, and the clutches have DRV_PLAY
- * units of play, so a reverse braking pulse turns no cam; the real
- * geometry and speeds are unknown and these are the calibration knobs. The
- * motor is brought up to date when B reads a switch or writes a channel,
- * and every DRV_POLL_NS while it turns for the KP's EXIU edges.
+ * ponytail: the cam is a list of switch edges in drive units (drv_cam),
+ * the motor a first-order speed (DRV_TAU driving, DRV_TAU_BRAKE braking)
+ * with DRV_UPS units per second at full drive; the real geometry and
+ * speeds are unknown and these are the calibration knobs. The motor is
+ * brought up to date only when B reads a switch or writes a channel.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -84,85 +53,35 @@
 #define DRV_UPS 250.0           /* cam units per second at full drive */
 #define DRV_TAU 0.003           /* s, speed time constant, driving */
 #define DRV_TAU_BRAKE 0.0005    /* s, braking (both outputs equal) */
-#define DRV_PLAY 1.0            /* units of motor play between the clutches */
+#define DRV_TURN 12.0           /* units per cam turn */
 
-/* a cam edge: at this position switch sw toggles */
-typedef struct {
+/*
+ * One cam turn, from rest (counted switch high, gate low): the edges at
+ * these positions toggle the counted switch or the gate.
+ */
+static const struct {
     double at;
-    uint8_t sw;
-} DrvEdge;
+    bool gate;
+} drv_cam[] = {
+    { 0.5, true },                                  /* up: gate rises */
+    { 1.5 }, { 2.5 }, { 3.5 }, { 4.5 }, { 5.5 },    /* counted x5, ends low */
+    { 6.2 },                                        /* down: counted rises */
+    { 6.7, true }, { 7.7, true }, { 8.7, true },    /* gate x5, ends low */
+    { 9.7, true }, { 10.7, true },
+};
 
 typedef struct {
     hwaddr pwm[2];              /* the channel held low to turn it */
-    hwaddr pin[4];              /* GPIO word of each cam switch */
-    uint32_t bit[4];
-    uint8_t exiu[4];            /* EXIU ch the switch interrupts on, 0 none */
-    uint8_t rest;               /* switch levels at the rest position */
-    const DrvEdge *cam;         /* turned forward */
-    int ncam;
-    double turn;                /* units per cam turn */
-    const DrvEdge *rcam;        /* turned in reverse, or NULL */
-    int nrcam;
-    double rturn;
-    double x, v;                /* the motor: units, units/s */
-    double lo, hi;              /* the clutches' play window on x */
-    double pos, rpos;           /* the forward and reverse cams */
+    hwaddr pin[2];              /* GPIO word of the counted, gate switch */
+    uint32_t bit[2];
+    double pos, v;              /* units, units/s */
     int64_t t;
-    unsigned sw;                /* switch levels last sent to the EXIU */
 } DrvMotor;
 
-/*
- * K-1 II, both motors: one cam turn from rest (switch 0, the counted one,
- * high; switch 1, the gate, low): the gate rises, the counted switch
- * toggles five times and ends low (up), then rises again and the gate
- * toggles five times and ends low (down, rest).
- */
-static const DrvEdge drv_cam_k1[] = {
-    { 0.5, 1 },                                     /* up: gate rises */
-    { 1.5 }, { 2.5 }, { 3.5 }, { 4.5 }, { 5.5 },    /* counted x5, ends low */
-    { 6.2 },                                        /* down: counted rises */
-    { 6.7, 1 }, { 7.7, 1 }, { 8.7, 1 },             /* gate x5, ends low */
-    { 9.7, 1 }, { 10.7, 1 },
+static DrvMotor drv_m[2] = {
+    { { 0x2C012040, 0x2C012030 }, { 0xD0002010, 0xD000200C }, { 2, 0x80 } },
+    { { 0x2C012840, 0x2C012830 }, { 0xD0002018, 0xD0002018 }, { 4, 2 } },
 };
-
-static DrvMotor drv_k1[] = {
-    { { 0x2C012040, 0x2C012030 }, { 0xD0002010, 0xD000200C }, { 2, 0x80 },
-      { 0 }, 1, drv_cam_k1, ARRAY_SIZE(drv_cam_k1), 12.0 },
-    { { 0x2C012840, 0x2C012830 }, { 0xD0002018, 0xD0002018 }, { 4, 2 },
-      { 0 }, 1, drv_cam_k1, ARRAY_SIZE(drv_cam_k1), 12.0 },
-};
-
-/*
- * KP: the mirror motor only, its four switches read on EXIU edges:
- * P4.1 (ch 1), P3.7 (ch 11), P6.2 (ch 13), P6.1 (ch 12). Rest: P4.1
- * high, P3.7 and P6.2 low. Mirror up counts three edges of P4.1, mirror
- * down three of P3.7 after P4.1 rises (see the header).
- */
-static const DrvEdge drv_cam_kp[] = {
-    { 0.5, 1 },                                     /* up: P3.7 rises */
-    { 1.5 }, { 2.5 }, { 3.5 },                      /* P4.1 x3, ends low */
-    { 4.2 },                                        /* down: P4.1 rises */
-    { 4.7, 1 }, { 5.7, 1 }, { 6.7, 1 },             /* P3.7 x3, ends low */
-};
-
-/*
- * KP reverse (charge) cam, P6.1 (switch 3) high and P6.2 (2) low at rest:
- * P6.1 falls and rises, then P6.2 toggles four times and ends low.
- */
-static const DrvEdge drv_rcam_kp[] = {
-    { 0.5, 3 }, { 1.0, 3 },                         /* P6.1 low, high */
-    { 1.5, 2 }, { 2.5, 2 }, { 3.5, 2 }, { 4.5, 2 }, /* P6.2 x4, ends low */
-};
-
-static DrvMotor drv_kp[] = {
-    { { 0x2C012040, 0x2C012030 },
-      { 0xD0002010, 0xD000200C, 0xD0002018, 0xD0002018 }, { 2, 0x80, 4, 2 },
-      { 1, 11, 13, 12 }, 1 | 8, drv_cam_kp, ARRAY_SIZE(drv_cam_kp), 8.0,
-      drv_rcam_kp, ARRAY_SIZE(drv_rcam_kp), 5.5 },
-};
-
-static DrvMotor *drv_m;
-static int drv_n;
 
 /* the fraction of time channel ch drives (its output low), as af.c's */
 static double drv_low(hwaddr ch)
@@ -180,24 +99,6 @@ static double drv_low(hwaddr ch)
     return c & 1 ? h : 1 - h;
 }
 
-static unsigned drv_cam(const DrvEdge *cam, int n, double turn, double pos)
-{
-    double p = fmod(pos, turn);
-    unsigned s = 0;
-
-    for (int i = 0; i < n && cam[i].at <= p; i++) {
-        s ^= 1u << cam[i].sw;
-    }
-    return s;
-}
-
-/* switch levels at the cams' positions, bit n = switch n */
-static unsigned drv_switches(const DrvMotor *m)
-{
-    return m->rest ^ drv_cam(m->cam, m->ncam, m->turn, m->pos) ^
-           (m->rcam ? drv_cam(m->rcam, m->nrcam, m->rturn, m->rpos) : 0);
-}
-
 static void drv_update(DrvMotor *m)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -205,109 +106,54 @@ static void drv_update(DrvMotor *m)
     double tau = v ? DRV_TAU : DRV_TAU_BRAKE;
     double dt = m->t ? (now - m->t) / 1e9 : 0, e = exp(-dt / tau);
 
-    m->x += v * dt + (m->v - v) * tau * (1 - e);
+    m->pos += v * dt + (m->v - v) * tau * (1 - e);
     m->v = v + (m->v - v) * e;
-    if (m->x > m->hi) {         /* the forward clutch turns the cam */
-        m->pos += m->x - m->hi;
-        m->hi = m->x;
-        m->lo = m->x - DRV_PLAY;
-    } else if (m->x < m->lo) {  /* the reverse one */
-        m->rpos += m->lo - m->x;
-        m->lo = m->x;
-        m->hi = m->x + DRV_PLAY;
-    }
     m->t = now;
 }
 
-static bool drv_init(void)
+/* switch levels at the motor's position: bit 0 counted, bit 1 gate */
+static unsigned drv_switches(const DrvMotor *m)
 {
-    if (!drv_m && pentax_body->drive) {
-        drv_m = pentax_body->drive == 2 ? drv_kp : drv_k1;
-        drv_n = pentax_body->drive == 2 ? ARRAY_SIZE(drv_kp) :
-                ARRAY_SIZE(drv_k1);
-        for (int i = 0; i < drv_n; i++) {
-            drv_m[i].sw = drv_m[i].rest;
-            drv_m[i].lo = -DRV_PLAY;
-        }
+    double p = fmod(m->pos, DRV_TURN);
+    unsigned s = 1;
+
+    if (p < 0) {
+        p += DRV_TURN;
     }
-    return drv_m;
-}
-
-/*
- * Switch edges as EXIU inputs (the KP's): while a motor turns, a
- * DRV_POLL_NS timer brings it to now and passes each switch change on.
- * ponytail: an edge comes up to DRV_POLL_NS late; upgrade by solving for
- * the next edge's time.
- */
-#define DRV_POLL_NS 50000
-static QEMUTimer *drv_tm;
-
-static void drv_poll(void *opaque)
-{
-    bool on = false;
-
-    for (int i = 0; i < drv_n; i++) {
-        DrvMotor *m = &drv_m[i];
-        unsigned s;
-
-        drv_update(m);
-        s = drv_switches(m);
-        for (int k = 0; k < 4; k++) {
-            if (m->exiu[k] && ((s ^ m->sw) >> k & 1)) {
-                pentax_exiu_input(m->exiu[k], m->sw >> k & 1, s >> k & 1);
-            }
-        }
-        m->sw = s;
-        on |= fabs(m->v) > 1 || drv_low(m->pwm[0]) != drv_low(m->pwm[1]);
+    for (int i = 0; i < ARRAY_SIZE(drv_cam) && drv_cam[i].at <= p; i++) {
+        s ^= drv_cam[i].gate ? 2 : 1;
     }
-    if (on) {
-        timer_mod(drv_tm, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  DRV_POLL_NS);
-    }
+    return s;
 }
 
 /* A PWM register write: bring the motors to now under the old drive. */
 void pentax_drive_sync(hwaddr pa)
 {
-    if (!drv_init()) {
-        return;
-    }
-    for (int i = 0; i < drv_n; i++) {
-        DrvMotor *m = &drv_m[i];
-
-        if ((pa & ~0xFULL) != m->pwm[0] && (pa & ~0xFULL) != m->pwm[1]) {
-            continue;
-        }
-        drv_update(m);
-        if (m->exiu[0]) {
-            if (!drv_tm) {
-                drv_tm = timer_new_ns(QEMU_CLOCK_VIRTUAL, drv_poll, NULL);
-            }
-            timer_mod(drv_tm, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      DRV_POLL_NS);
-        }
+    if (pentax_body->drive &&
+        ((pa >= 0x2C012030 && pa < 0x2C012050) ||
+         (pa >= 0x2C012830 && pa < 0x2C012850))) {
+        drv_update(&drv_m[pa >= 0x2C012800]);
     }
 }
 
 /* B reads GPIO word pa: the cam switches on it */
 uint32_t pentax_drive_gpio(hwaddr pa, uint32_t word)
 {
-    if (!drv_init()) {
+    if (!pentax_body->drive) {
         return word;
     }
-    for (int i = 0; i < drv_n; i++) {
+    for (int i = 0; i < 2; i++) {
         DrvMotor *m = &drv_m[i];
-        unsigned s = ~0u;
 
-        for (int k = 0; k < 4; k++) {
-            if (!m->bit[k] || pa != m->pin[k]) {
-                continue;
+        if (pa != m->pin[0] && pa != m->pin[1]) {
+            continue;
+        }
+        drv_update(m);
+        for (int k = 0; k < 2; k++) {
+            if (pa == m->pin[k]) {
+                word = (word & ~m->bit[k]) |
+                       (drv_switches(m) >> k & 1 ? m->bit[k] : 0);
             }
-            if (s == ~0u) {
-                drv_update(m);
-                s = drv_switches(m);
-            }
-            word = (word & ~m->bit[k]) | (s >> k & 1 ? m->bit[k] : 0);
         }
     }
     return word;

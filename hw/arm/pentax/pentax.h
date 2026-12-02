@@ -141,7 +141,7 @@ typedef struct PentaxBody {
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
     bool sd2;               /* second card slot behind SdBusSwitch */
     uint8_t board_id;       /* KP board-ID straps (io.c); 0 = not driven */
-    uint8_t drive;          /* release drive (drive.c): 1 K-1 II, 2 KP */
+    bool drive;             /* mirror and charge motors (drive.c) */
     PentaxCis cis;
 } PentaxBody;
 

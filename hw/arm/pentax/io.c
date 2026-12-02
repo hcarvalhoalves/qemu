@@ -447,7 +447,8 @@ static void pentax_ap_start(void)
  * (CLensService +0x138), seen 0x20 at F8 and 0x24 at F9.51. A lens whose
  * LensInfo item 0x13 is set (FUN_402768f0) gets the aperture over the lens
  * link instead (FUN_4027693c), never command 7. Logged on each change.
- * ponytail: logged only, the lens takes no position from it (upgrade:
+ * ponytail: logged only, the lens takes no position from it; k1hle skips
+ * the release drive task, so a still sends none (upgrade: run that task,
  * map the value to an f-number, use it for the still).
  */
 static void pentax_lens_aperture(const uint8_t *rx)

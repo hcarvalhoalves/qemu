@@ -174,9 +174,9 @@ static void pentax_nr_done(void *opaque)
  *    sensor (FUN_40235dfc adds the difference to the exposure).
  *  stills: the gains at the readout, times t / T_raw x (F_raw / F)^2 with
  *    the shutter time and f-number the mechanism mock reports: the shutter
- *    is mechanical (timed by the drive task on reload timer ch0, drive.c;
- *    skipped with board ID 0 on the KP) and SHR is at its minimum, so Tv
- *    reaches no modelled image bus, and no lens is modelled.
+ *    is mechanical (k1hle on the K-1 II; skipped with board ID 0 on the KP)
+ *    and SHR is at its minimum, so Tv reaches no modelled bus, and no lens
+ *    is modelled.
  *  latch: LV takes the sensor's registers (SHR, SVR, analog gain, mode)
  *    as latched at the VD before the last one, so a value written after a
  *    frame end shows one picture later than at once (INF: the real part
@@ -333,8 +333,8 @@ static double pentax_lv_k(void)
 }
 
 /*
- * Shutter and lens (mock). The picture takes neither from the drive model
- * (drive.c): k1hle reports what the firmware set (its job 7) to PENTAX_MECH,
+ * Shutter and lens (mock). Neither is modelled: k1hle plays the mirror and
+ * shutter and reports what the firmware set (its job 7) to PENTAX_MECH,
  * u32 each, 0 = not reported (then the raw's own T or F, i.e. no change):
  *  +0 the still's shutter time in us, +4 its f-number x 100 (at each
  *    CaptureBayer entry);
