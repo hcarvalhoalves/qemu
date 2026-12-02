@@ -250,8 +250,14 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
         return NULL;
     }
 
-    jc->array[hash].pc = s.pc;
-    qatomic_set(&jc->array[hash].tb, tb);
+    /*
+     * A TB cut short by the icount budget would evict the full TB at
+     * the same pc, which is the one wanted next time.
+     */
+    if (!(s.cflags & CF_COUNT_MASK)) {
+        jc->array[hash].pc = s.pc;
+        qatomic_set(&jc->array[hash].tb, tb);
+    }
 
 hit:
     /*
@@ -972,12 +978,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
                 /*
                  * We add the TB in the virtual pc hash table
-                 * for the fast lookup
+                 * for the fast lookup (not a TB cut short, see tb_lookup)
                  */
-                h = tb_jmp_cache_hash_func(s.pc);
-                jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = s.pc;
-                qatomic_set(&jc->array[h].tb, tb);
+                if (!(s.cflags & CF_COUNT_MASK)) {
+                    h = tb_jmp_cache_hash_func(s.pc);
+                    jc = cpu->tb_jmp_cache;
+                    jc->array[h].pc = s.pc;
+                    qatomic_set(&jc->array[h].tb, tb);
+                }
             }
 
 #ifndef CONFIG_USER_ONLY
