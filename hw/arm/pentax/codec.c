@@ -1324,9 +1324,118 @@ static void pentax_axi_update(void)
                  (pentax_axi_b & PENTAX_W20(0x20024204) & 1));
 }
 
+/*
+ * RELC 0x3A000000, GIC 0x69: the LZ77 decompressor (dd_relc.c). KP open
+ * 0x4030E4D0 (clock 0x3F000040 bit 4, reset 0x3F00000C bit 4) sets +0
+ * bit 0 and spins until it clears (soft reset), then INTE +0xC = 0xF.
+ * The firmware update decodes the sub-MCU image with it (KP
+ * LoadFirmwareForUser 0x405F8158 -> 0x409782B4; K-1 II FUN_40999FC0):
+ * +0x2C = 1, +8 mode bits 0, +0x18 source, +0x20 destination, +0x1C /
+ * +0x24 0, then +4 bit 0 starts (self-clearing here) and it waits up to
+ * 3 s for any of event flags 7. ISR 0x4030EAD6 (K-1 II FUN_4021103A,
+ * handler table 0x41011B88 + 4 x 0x69) tests INTF +0x10 & INTE: bit 2
+ * -> flag 2, bit 0 -> flag 4, bit 1 (with +0x2C = 1) or bit 3 -> flag 1,
+ * and clears the bit by writing 0 to it. The stream is the update file's
+ * format (prime-iv/firmware/pdecomp.py): big-endian u16 block lengths,
+ * 0 ends, 0xE000 = 0x6000 stored bytes; each block a 16-bit copy map
+ * then literals and 2-byte back-references, ending with a u16 0.
+ * The end must come later than the start: the caller starts (0x4030E60C)
+ * and only then clears its flags and waits (0x4030E61C), so an end
+ * raised at the start write is wiped and the wait times out (seen: the
+ * update's "problem with the firmware update file" screen).
+ * ponytail: the end is reported as INTF bit 1 (which bit means "done" is
+ * not known: the one caller accepts any), 1 ms after the start; no error
+ * status, the result registers +0x30 / +0x3C-+0x4C are left alone (read
+ * but unused), output is capped at 64 MiB.
+ */
+static uint8_t *pentax_w3a;
+static uint32_t pentax_relc_intf;
+static QEMUTimer *pentax_relc_t;
+
+#define RELC_W(o) ((uint32_t)ldl_le_p(pentax_w3a + (o)))
+
+static void pentax_relc_update(void)
+{
+    qemu_set_irq(pentax_irq(0x69), pentax_relc_intf & RELC_W(0xC) & 0xF);
+}
+
+static void pentax_relc_done(void *opaque)
+{
+    pentax_relc_intf |= 2;
+    pentax_relc_update();
+}
+
+static void pentax_relc_decode(void)
+{
+    AddressSpace *as = &address_space_memory;
+    MemTxAttrs at = MEMTXATTRS_UNSPECIFIED;
+    uint32_t src = RELC_W(0x18), dst = RELC_W(0x20);
+    GByteArray *out = g_byte_array_new();
+    uint8_t *blk = g_malloc(0x8000), hdr[2];
+
+    while (out->len < 64 * MiB) {
+        uint32_t n, p = 0, map = 0, mask = 0;
+
+        address_space_read(as, src, at, hdr, 2);
+        src += 2;
+        n = lduw_be_p(hdr);
+        if (!n || n > 0x8000) {
+            break;                              /* end (or not a stream) */
+        }
+        if (n == 0xE000) {                      /* stored block */
+            n = 0x6000;
+            address_space_read(as, src, at, blk, n);
+            g_byte_array_append(out, blk, n);
+            src += n;
+            continue;
+        }
+        address_space_read(as, src, at, blk, n);
+        src += n;
+        while (p + 2 < n) {
+            if (!mask) {
+                map = lduw_be_p(blk + p);
+                p += 2;
+                mask = 0x8000;
+                continue;
+            }
+            if (map & mask) {
+                uint32_t len = (blk[p] & 7) + 3, off, i, b;
+
+                off = (blk[p] & 0xF8) << 5 | blk[p + 1];
+                p += 2;
+                if (len == 10) {
+                    do {
+                        b = blk[p++];
+                        len += b;
+                    } while (b == 0xFF && p < n);
+                }
+                if (!off || off > out->len) {
+                    goto done;                  /* corrupt: stop here */
+                }
+                for (i = 0; i < len; i++) {     /* may overlap the cursor */
+                    g_byte_array_append(out, out->data + out->len - off, 1);
+                }
+            } else {
+                g_byte_array_append(out, blk + p++, 1);
+            }
+            mask >>= 1;
+        }
+    }
+done:
+    address_space_write(as, dst, at, out->data, out->len);
+    g_byte_array_free(out, true);
+    g_free(blk);
+}
+
 /* Register-file window hooks (machine.c). */
 uint32_t pentax_codec_rd(hwaddr pa, uint32_t val)
 {
+    if (pa == 0x3A000000) {
+        val &= ~1u;                             /* soft reset done */
+    }
+    if (pa == 0x3A000010) {
+        val = pentax_relc_intf;
+    }
     if (pa == 0x200E000C) {
         val = pentax_raw_intf;
     }
@@ -1347,6 +1456,27 @@ uint32_t pentax_codec_rd(hwaddr pa, uint32_t val)
 
 void pentax_codec_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
 {
+    if (pa >= 0x3A000000 && pa < 0x3A000100) {
+        pentax_w3a = w->mem + addr - (pa - 0x3A000000);
+        if (pa == 0x3A000000) {
+            pentax_relc_intf = 0;
+            if (pentax_relc_t) {
+                timer_del(pentax_relc_t);
+            }
+        } else if (pa == 0x3A000010) {
+            pentax_relc_intf &= val;            /* a 0 bit clears */
+        } else if (pa == 0x3A000004 && (val & 1)) {
+            stl_le_p(pentax_w3a + 4, val & ~1u);
+            pentax_relc_decode();
+            if (!pentax_relc_t) {
+                pentax_relc_t = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                             pentax_relc_done, NULL);
+            }
+            timer_mod(pentax_relc_t,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+        }
+        pentax_relc_update();
+    }
     if (pa == 0xD0010034) {
         pentax_h264_sta &= ~val;
     }
