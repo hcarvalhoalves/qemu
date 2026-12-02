@@ -28,8 +28,9 @@
  * FUN_4035D848 0x1802 and ms x 843.5, and the drive task's curtain timer
  * at 1/125 s ctrl 0x1402 and 0xCDC0, 7.8 ms at 27 MHz / 4); 3 counts
  * events (below).
- * ponytail: every channel counts down on the virtual clock at its count
- * source's rate; reload ignored for the count; interrupts only on the
+ * ponytail: a started channel counts down from its reload on the virtual
+ * clock at the rate of its count source (pentax_tmr_left); one never
+ * started reads a free-running down count; interrupts only on the
  * channels the body lists (below).
  * PENTAX_TMR_HZ is the calibration knob.
  * Two reads never return the same value: TCG can run the code between two
@@ -78,6 +79,7 @@ static uint8_t *pentax_tmr_mem;           /* io-2c window at 0x2C011000 */
 static uint32_t pentax_tmr_ev[10];        /* event-count mode counts */
 static int64_t pentax_tmr_due[10];        /* next underflow (ns), 0 = none */
 static bool pentax_tmr_uf[10];            /* UF latch */
+static int64_t pentax_tmr_held[10];       /* count held by CNTE off, or -1 */
 
 static int64_t pentax_tmr_period(uint8_t *mem, int ch)
 {
@@ -96,6 +98,10 @@ static bool pentax_tmr_uf_now(uint8_t *mem, int ch, uint32_t ctrl)
         p = pentax_tmr_period(mem, ch);
         pentax_tmr_due[ch] = ctrl & 0x10 ?      /* RELD: the next one */
             now + p - (now - pentax_tmr_due[ch]) % p : 0;
+        if (!pentax_tmr_due[ch]) {
+            /* one-shot: reloaded and stopped (INF, see pentax_tmr_left) */
+            pentax_tmr_held[ch] = ldl_le_p(mem + ch * 16 + 8);
+        }
     }
     return pentax_tmr_uf[ch];
 }
@@ -124,6 +130,34 @@ void pentax_tmr_pulse(int ch, unsigned n)
             }
         }
     }
+}
+
+/*
+ * The count of a started channel: from the reload value down to 0 within
+ * each period, (reload + 1) counts to the underflow. KP B's release-drive
+ * timer (ch4, FUN_40370788) takes its elapsed time as (reload - count) / 27
+ * + the periods counted in its ISR; with the free-running count it read
+ * 1.8 s at the first tick and the drive task cut every run as a "SEQUENCE
+ * TIMEOUT" (190 ms). CNTE off holds the count (pentax_tmr_held): the
+ * same timer's stop takes its elapsed time from it. A one-shot channel
+ * holds its reload value after the underflow (INF: the ISR adds the whole
+ * period, so (reload - count) must then be 0). Two reads in a row still
+ * differ (above).
+ */
+static uint32_t pentax_tmr_left(int ch)
+{
+    static uint32_t last[10];
+    uint32_t c = ldl_le_p(pentax_tmr_mem + ch * 16);
+    int64_t ns = pentax_tmr_due[ch] - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t n = muldiv64(MAX(ns, 0), PENTAX_TMR_HZ,
+                          NANOSECONDS_PER_SECOND *
+                          (uint64_t)pentax_tmr_div(c));
+    uint32_t v = n ? n - 1 : 0;
+
+    if (v == last[ch] && v) {
+        v--;
+    }
+    return last[ch] = v;
 }
 
 static void pentax_tmr_arm(int ch)
@@ -709,10 +743,18 @@ bool pentax_soc_rd(hwaddr pa, uint32_t *val)
         if ((pa & 0xf) == 4) {
             if (pentax_tmr_evmode(ch)) {
                 pentax_af_motor();
+                *val = pentax_tmr_ev[ch];
+            } else {
+                uint32_t c = pentax_tmr_mem ?
+                             ldl_le_p(pentax_tmr_mem + ch * 16) : 0;
+
+                if (pentax_tmr_mem) {
+                    pentax_tmr_uf_now(pentax_tmr_mem, ch, c);  /* due */
+                }
+                *val = pentax_tmr_due[ch] ? pentax_tmr_left(ch) :
+                       pentax_tmr_held[ch] >= 0 ? pentax_tmr_held[ch] :
+                       pentax_tmr_count(ch, c);
             }
-            *val = pentax_tmr_evmode(ch) ? pentax_tmr_ev[ch] :
-                   pentax_tmr_count(ch, pentax_tmr_mem ?
-                                    ldl_le_p(pentax_tmr_mem + ch * 16) : 0);
             return true;
         }
     }
@@ -728,9 +770,16 @@ void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         if (!(val & 4)) {
             pentax_tmr_uf[ch] = false;          /* UF is cleared by 0 */
         }
-        if (!(val & 2)) {
-            pentax_tmr_due[ch] = 0;             /* CNTE off */
+        if (!(val & 2)) {                       /* CNTE off: holds */
+            if (pentax_tmr_due[ch]) {
+                pentax_tmr_uf_now(pentax_tmr_mem, ch, val);
+            }
+            if (pentax_tmr_due[ch]) {
+                pentax_tmr_held[ch] = pentax_tmr_left(ch);
+            }
+            pentax_tmr_due[ch] = 0;
         } else if (val & 1) {                   /* TRG: (re)start */
+            pentax_tmr_held[ch] = -1;
             stl_le_p(pentax_tmr_mem + ch * 16, val & ~1u);  /* reads 0 */
             pentax_tmr_due[ch] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                  pentax_tmr_period(pentax_tmr_mem, ch);
@@ -751,6 +800,10 @@ void pentax_soc_init(void)
 {
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+    for (int i = 0; i < ARRAY_SIZE(pentax_tmr_held); i++) {
+        pentax_tmr_held[i] = -1;            /* never started: free-running */
+    }
 
     memory_region_init_io(mr, NULL, &pentax_ipcu_ops, NULL, "k1ii-ipcu",
                           0x1000);
