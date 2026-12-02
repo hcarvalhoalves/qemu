@@ -441,10 +441,12 @@ static void pentax_jpg_done(void *opaque)
  * out) at + 0xC00 + 0x60 x bank (Vdpb_Get FUN_40313dbc: +4 bit 24 valid,
  * +0 serial, +0x40 the stream's serial, +0xC/+0x10 PTS/DTS, +0x44 bits
  * 16-31 error).
- * ponytail: no decoder: each stream request 1 ms after its 0x2000 gives a
- * mid-grey picture in the next of PENTAX_DPB banks the ARM has freed (a
- * stall, not an error, if it holds them all). Upgrade: decode the board's
- * own DC-only streams to show the recorded mosaic.
+ * Each stream request (the stream at work + Vcpb +0x14, +0x18 bytes;
+ * Annex B, AUD first) is decoded 1 ms after its 0x2000 into the next of
+ * PENTAX_DPB banks the ARM has freed (a stall, not an error, if it holds
+ * them all). ponytail: the decoder reads only the board's own mosaic
+ * streams (pentax_h264_dec_frame); any other stream gives a mid-grey
+ * picture. Upgrade: a real decoder for camera-made clips.
  */
 #define H264_W(i) (pentax_d0 + 0x18000 + 2 * (i))
 #define H264_QP 24
@@ -716,13 +718,119 @@ static void pentax_h264_hadamard(const double *a, double *o, int n, int div)
 #undef H
 }
 
+/*
+ * One macroblock (mx, my) of the mosaic into the reconstruction (w wide,
+ * NV12: luma r, CbCr rc): DC prediction from it, then the DC levels lv
+ * (0-15 the luma 4x4 blocks' in raster order, 16-19 Cb's and 20-23 Cr's
+ * 2x2). Encoding (in = the source frame, same layout) chooses lv first;
+ * decoding (in NULL) takes them as given.
+ */
+static void pentax_h264_mb(uint8_t *r, uint8_t *rc, int w, int mx, int my,
+                           const uint8_t *in, int *lv)
+{
+    int sum = 0, cnt, p = 128, d, i, k, x, y;
+    double f[16], cf[16];
+    uint8_t *ry = r + my * 16 * w + mx * 16;
+
+    /* luma: Intra16x16 DC prediction from the reconstruction */
+    for (i = 0; i < 16; i++) {
+        if (my) {
+            sum += ry[i - w];
+        }
+        if (mx) {
+            sum += ry[i * w - 1];
+        }
+    }
+    cnt = (my ? 16 : 0) + (mx ? 16 : 0);
+    if (cnt) {
+        p = (sum + cnt / 2) / cnt;
+    }
+    /*
+     * Each 4x4 block's DC: dcY = H c H (c the 4x4 levels, H the 4x4
+     * Hadamard), at QP 24 adding (40 dcY + 32) >> 6 to the block's
+     * pixels; c = H f H / 16 for the wanted f.
+     */
+    if (in) {
+        for (i = 0; i < 16; i++) {
+            d = pentax_h264_mean(in + (ry - r) + (i >> 2) * 4 * w +
+                                 (i & 3) * 4, w, 1, 4) - p;
+            f[i] = d * 64 / 40.0;
+        }
+        pentax_h264_hadamard(f, cf, 4, 16);
+        for (i = 0; i < 16; i++) {
+            lv[i] = MIN(MAX(lround(cf[i]), -2000), 2000);
+        }
+    }
+    for (i = 0; i < 16; i++) {
+        cf[i] = lv[i];
+    }
+    pentax_h264_hadamard(cf, f, 4, 1);
+    for (i = 0; i < 16; i++) {
+        d = MIN(MAX(p + ((40 * (int)f[i] + 32) >> 6), 0), 255);
+        for (y = 0; y < 4; y++) {
+            memset(ry + ((i >> 2) * 4 + y) * w + (i & 3) * 4, d, 4);
+        }
+    }
+    /* chroma (Cb, Cr interleaved): each 4x4 block's DC prediction */
+    for (k = 0; k < 2; k++) {
+        uint8_t *rq = rc + my * 8 * w + mx * 16 + k;
+        int *cl = lv + 16 + 4 * k, pb[4];
+
+        for (i = 0; i < 4; i++) {
+            int bx = i & 1, by = i >> 1, st = 0, sl = 0, j;
+            bool top = my, left = mx;
+
+            for (j = 0; j < 4; j++) {
+                if (top) {
+                    st += rq[(bx * 4 + j) * 2 - w];
+                }
+                if (left) {
+                    sl += rq[(by * 4 + j) * w - 2];
+                }
+            }
+            /* 8.3.4.1-3: block 1 prefers top, block 2 left */
+            if (i == 1 && top) {
+                left = false;
+            } else if (i == 2 && left) {
+                top = false;
+            }
+            pb[i] = top && left ? (st + sl + 4) >> 3 :
+                    top ? (st + 2) >> 2 : left ? (sl + 2) >> 2 : 128;
+            if (in) {
+                d = pentax_h264_mean(in + (rq - r) + by * 4 * w + bx * 8,
+                                     w, 2, 4) - pb[i];
+                f[i] = d * 64 / 80.0;
+            }
+        }
+        /* QP 24: dcC = H c H adds (80 dcC + 32) >> 6 */
+        if (in) {
+            pentax_h264_hadamard(f, cf, 2, 4);
+            for (i = 0; i < 4; i++) {
+                cl[i] = MIN(MAX(lround(cf[i]), -2000), 2000);
+            }
+        }
+        for (i = 0; i < 4; i++) {
+            cf[i] = cl[i];
+        }
+        pentax_h264_hadamard(cf, f, 2, 1);
+        for (i = 0; i < 4; i++) {
+            d = MIN(MAX(pb[i] + ((80 * (int)f[i] + 32) >> 6), 0), 255);
+            for (y = 0; y < 4; y++) {
+                for (x = 0; x < 4; x++) {
+                    rq[((i >> 1) * 4 + y) * w + ((i & 1) * 4 + x) * 2] = d;
+                }
+            }
+        }
+    }
+}
+
 /* Encode one w x h NV12 frame into o (AUD, SPS, PPS, IDR slice); the NAL
  * sizes without start codes go to sz[4]. Returns the byte count. */
 static size_t pentax_h264_frame(const uint8_t *in, int w, int h, uint8_t *o,
                                 uint32_t *sz)
 {
-    int mw = w / 16, mh = h / 16, mx, my, x, y, i, k;
-    uint8_t *r = g_malloc(w * h * 3 / 2), *rc = r + w * h;
+    int mw = w / 16, mh = h / 16, mx, my, i;
+    uint8_t *r = g_malloc(w * h * 3 / 2);
     PentaxBits b = { g_malloc0(mw * mh * 160 + 64) };
     size_t n = 0, m;
 
@@ -778,99 +886,18 @@ static size_t pentax_h264_frame(const uint8_t *in, int w, int h, uint8_t *o,
     pentax_ue(&b, 1);                           /* deblocking off */
     for (my = 0; my < mh; my++) {
         for (mx = 0; mx < mw; mx++) {
-            int sum = 0, cnt = 0, p = 128, d, cl[16], zz[16];
-            double f[16], cf[16];
-            uint8_t *ry = r + my * 16 * w + mx * 16;
+            int lv[24], zz[16];
 
-            /* luma: Intra16x16 DC prediction from the reconstruction */
+            pentax_h264_mb(r, r + w * h, w, mx, my, in, lv);
             for (i = 0; i < 16; i++) {
-                if (my) {
-                    sum += ry[i - w];
-                }
-                if (mx) {
-                    sum += ry[i * w - 1];
-                }
-            }
-            cnt = (my ? 16 : 0) + (mx ? 16 : 0);
-            if (cnt) {
-                p = (sum + cnt / 2) / cnt;
-            }
-            /*
-             * Each 4x4 block's DC: dcY = H c H (c the 4x4 levels, H the
-             * 4x4 Hadamard), at QP 24 adding (40 dcY + 32) >> 6 to the
-             * block's pixels; c = H f H / 16 for the wanted f.
-             */
-            for (i = 0; i < 16; i++) {
-                d = pentax_h264_mean(in + (ry - r) + (i >> 2) * 4 * w +
-                                     (i & 3) * 4, w, 1, 4) - p;
-                f[i] = d * 64 / 40.0;
-            }
-            pentax_h264_hadamard(f, cf, 4, 16);
-            for (i = 0; i < 16; i++) {
-                cl[i] = MIN(MAX(lround(cf[i]), -2000), 2000);
-                cf[i] = cl[i];
-            }
-            pentax_h264_hadamard(cf, f, 4, 1);
-            for (i = 0; i < 16; i++) {
-                d = MIN(MAX(p + ((40 * (int)f[i] + 32) >> 6), 0), 255);
-                for (y = 0; y < 4; y++) {
-                    memset(ry + ((i >> 2) * 4 + y) * w + (i & 3) * 4, d, 4);
-                }
-            }
-            for (i = 0; i < 16; i++) {
-                zz[i] = cl[h264_zigzag[i]];
+                zz[i] = lv[h264_zigzag[i]];
             }
             pentax_ue(&b, 7);                   /* I_16x16_2_1_0 */
             pentax_ue(&b, 0);                   /* chroma DC prediction */
             pentax_se(&b, 0);
             pentax_h264_block(&b, zz, 16);
-            /* chroma (Cb, Cr interleaved): each 4x4 block's DC prediction */
-            for (k = 0; k < 2; k++) {
-                uint8_t *rq = rc + my * 8 * w + mx * 16 + k;
-                int pb[4];
-
-                for (i = 0; i < 4; i++) {
-                    int bx = i & 1, by = i >> 1, st = 0, sl = 0, j;
-                    bool top = my, left = mx;
-
-                    for (j = 0; j < 4; j++) {
-                        if (top) {
-                            st += rq[(bx * 4 + j) * 2 - w];
-                        }
-                        if (left) {
-                            sl += rq[(by * 4 + j) * w - 2];
-                        }
-                    }
-                    /* 8.3.4.1-3: block 1 prefers top, block 2 left */
-                    if (i == 1 && top) {
-                        left = false;
-                    } else if (i == 2 && left) {
-                        top = false;
-                    }
-                    pb[i] = top && left ? (st + sl + 4) >> 3 :
-                            top ? (st + 2) >> 2 : left ? (sl + 2) >> 2 : 128;
-                    d = pentax_h264_mean(in + (rq - r) + by * 4 * w + bx * 8,
-                                         w, 2, 4) - pb[i];
-                    f[i] = d * 64 / 80.0;
-                }
-                /* QP 24: dcC = H c H adds (80 dcC + 32) >> 6 */
-                pentax_h264_hadamard(f, cf, 2, 4);
-                for (i = 0; i < 4; i++) {
-                    cl[i] = MIN(MAX(lround(cf[i]), -2000), 2000);
-                    cf[i] = cl[i];
-                }
-                pentax_h264_hadamard(cf, f, 2, 1);
-                for (i = 0; i < 4; i++) {
-                    d = MIN(MAX(pb[i] + ((80 * (int)f[i] + 32) >> 6), 0), 255);
-                    for (y = 0; y < 4; y++) {
-                        for (x = 0; x < 4; x++) {
-                            rq[((i >> 1) * 4 + y) * w + ((i & 1) * 4 + x) * 2]
-                                = d;
-                        }
-                    }
-                }
-                pentax_h264_block(&b, cl, 4);
-            }
+            pentax_h264_block(&b, lv + 16, 4);
+            pentax_h264_block(&b, lv + 20, 4);
         }
     }
     m = pentax_h264_nal(o + n, 0x65, &b);
@@ -878,6 +905,189 @@ static size_t pentax_h264_frame(const uint8_t *in, int w, int h, uint8_t *o,
     g_free(b.p);
     g_free(r);
     return n;
+}
+
+/* Bit reader for the decoder; reads past the end give zeros. */
+typedef struct {
+    const uint8_t *p;
+    size_t n, end;      /* bit position, bits held */
+} PentaxBitsR;
+
+static uint32_t pentax_rbits(PentaxBitsR *b, int len)
+{
+    uint32_t v = 0;
+
+    while (len--) {
+        v = v << 1 | (b->n < b->end && b->p[b->n / 8] >> (7 - (b->n & 7)) & 1);
+        b->n++;
+    }
+    return v;
+}
+
+static int pentax_rue(PentaxBitsR *b)
+{
+    int z = 0;
+
+    while (!pentax_rbits(b, 1)) {
+        if (++z > 24) {
+            return -1;
+        }
+    }
+    return (1 << z) - 1 + pentax_rbits(b, z);
+}
+
+static int pentax_rse(PentaxBitsR *b)
+{
+    int v = pentax_rue(b);
+
+    return v & 1 ? (v + 1) / 2 : -v / 2;
+}
+
+/* The index of the code at b in a VLC table of cnt (len, bits), or -1. */
+static int pentax_rvlc(PentaxBitsR *b, const uint8_t *len,
+                       const uint8_t *bits, int cnt)
+{
+    int i;
+
+    for (i = 0; i < cnt; i++) {
+        PentaxBitsR t = *b;
+
+        if (len[i] && pentax_rbits(&t, len[i]) == bits[i]) {
+            *b = t;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Read one CAVLC block (9.2) as pentax_h264_block writes it, nC 0 or -1. */
+static bool pentax_h264_rblock(PentaxBitsR *b, int *c, int n)
+{
+    int lv[16], run[16], tc, t1, tz = 0, sl, i, k, z;
+    int t = n == 4;
+
+    memset(c, 0, n * sizeof(*c));
+    k = pentax_rvlc(b, &h264_ct_len[t][0][0], &h264_ct_bits[t][0][0], 68);
+    tc = k / 4, t1 = k % 4;
+    if (k < 0 || tc > n) {
+        return false;
+    }
+    for (i = 0; i < t1; i++) {
+        lv[i] = pentax_rbits(b, 1) ? -1 : 1;
+    }
+    sl = tc > 10 && t1 < 3;
+    for (i = t1; i < tc; i++) {
+        int pre = 0, code;
+
+        while (!pentax_rbits(b, 1)) {
+            if (++pre > 15) {
+                return false;               /* only the encoder's escape */
+            }
+        }
+        code = MIN(pre, 15) << sl;
+        if (pre == 14 && !sl) {
+            code += pentax_rbits(b, 4);
+        } else if (pre == 15) {
+            code += pentax_rbits(b, 12) + (sl ? 0 : 15);
+        } else {
+            code += pentax_rbits(b, sl);
+        }
+        if (i == t1 && t1 < 3) {
+            code += 2;
+        }
+        lv[i] = code & 1 ? (-code - 1) >> 1 : (code + 2) >> 1;
+        sl = MAX(sl, 1);
+        if (abs(lv[i]) > 3 << (sl - 1) && sl < 6) {
+            sl++;
+        }
+    }
+    if (tc && tc < n) {
+        tz = pentax_rvlc(b, h264_tz_len[t][tc - 1], h264_tz_bits[t][tc - 1],
+                         16);
+    }
+    for (i = 0, z = tz; i < tc - 1; i++) {
+        k = MIN(z, 7) - 1;
+        run[i] = z > 0 ? pentax_rvlc(b, h264_rb_len[k], h264_rb_bits[k], 15)
+                       : 0;
+        if (run[i] < 0) {
+            return false;
+        }
+        z -= run[i];
+    }
+    if (z < 0) {
+        return false;
+    }
+    for (i = tc - 1, k = -1; i >= 0; i--) {
+        k += (i == tc - 1 ? z : run[i]) + 1;
+        if (k >= n) {
+            return false;
+        }
+        c[k] = lv[i];
+    }
+    return true;
+}
+
+/*
+ * Decode the IDR slice of an Annex B access unit into a w x h NV12
+ * picture r. ponytail: only the board's own streams (pentax_h264_frame:
+ * every macroblock I_16x16_2_1_0, QP 24, deblocking off; SPS / PPS not
+ * read); false for anything else.
+ */
+static bool pentax_h264_dec_frame(const uint8_t *s, size_t n, uint8_t *r,
+                                  int w, int h)
+{
+    g_autofree uint8_t *q = NULL;
+    PentaxBitsR b = { 0 };
+    size_t i, m = 0;
+    int z = 0, mx, my, k;
+
+    for (i = 0; i + 4 < n; i++) {
+        if (!s[i] && !s[i + 1] && s[i + 2] == 1 && (s[i + 3] & 0x1F) == 5) {
+            break;
+        }
+    }
+    if (i + 4 >= n) {
+        return false;
+    }
+    q = g_malloc(n);
+    for (i += 4; i < n; i++) {          /* RBSP: drop emulation prevention */
+        if (z >= 2 && s[i] < 3) {
+            break;                      /* the next start code */
+        }
+        if (z >= 2 && s[i] == 3) {
+            z = 0;
+            continue;
+        }
+        z = s[i] ? 0 : z + 1;
+        q[m++] = s[i];
+    }
+    b.p = q, b.end = m * 8;
+    if (pentax_rue(&b) || pentax_rue(&b) % 5 != 2 || pentax_rue(&b)) {
+        return false;                   /* first_mb, I slice, PPS 0 */
+    }
+    pentax_rbits(&b, 4);                /* frame_num */
+    pentax_rue(&b);                     /* idr_pic_id */
+    pentax_rbits(&b, 2);
+    if (pentax_rse(&b) || pentax_rue(&b) != 1) {
+        return false;                   /* QP 24, deblocking off */
+    }
+    for (my = 0; my < h / 16; my++) {
+        for (mx = 0; mx < w / 16; mx++) {
+            int lv[24], c[16];
+
+            if (pentax_rue(&b) != 7 || pentax_rue(&b) || pentax_rse(&b) ||
+                !pentax_h264_rblock(&b, c, 16) ||
+                !pentax_h264_rblock(&b, lv + 16, 4) ||
+                !pentax_h264_rblock(&b, lv + 20, 4) || b.n > b.end) {
+                return false;
+            }
+            for (k = 0; k < 16; k++) {
+                lv[h264_zigzag[k]] = c[k];
+            }
+            pentax_h264_mb(r, r + w * h, w, mx, my, NULL, lv);
+        }
+    }
+    return true;
 }
 
 /* One-entry decode FIFO (hi/lo words at i, i + 1): hand out the head. */
@@ -895,22 +1105,41 @@ static void pentax_h264_decode(void)
 {
     hwaddr work = PENTAX_GPIO(0xD0014188) + 0x40000000ULL;
     uint32_t ysz = PENTAX_GPIO(0xD0014104);
-    g_autofree uint8_t *grey = g_malloc(ysz * 3 / 2);
-    int k;
+    uint32_t ls = PENTAX_GPIO(0xD001410C) & 0xFFF;
+    int w = ls & ~15, h = ls ? ysz / ls & ~15 : 0, k;
+    g_autofree uint8_t *pic = NULL;
 
-    memset(grey, 0x80, ysz * 3 / 2);
+    if (w < 16 || h < 16 || w > 4096 || h > 2304 || ysz != w * h) {
+        qemu_log_mask(LOG_GUEST_ERROR, "pentax: h264 picture %d x %d\n",
+                      w, h);
+        return;
+    }
+    pic = g_malloc(ysz * 3 / 2);
+    cpu_disable_ticks();    /* host codec time is not guest time */
     while (pentax_h264_n[0] && pentax_h264_n[1] < 16 &&
-           pentax_h264_n[2] < 16 && ysz <= 16 * MiB) {
-        uint8_t idx = pentax_h264_q[0][0], cpb[0x14], dpb[0x60] = { 0 };
+           pentax_h264_n[2] < 16) {
+        uint8_t idx = pentax_h264_q[0][0], cpb[0x1C], dpb[0x60] = { 0 };
+        uint32_t len;
 
         k = ctz32(~pentax_h264_dbusy);
         if (k >= PENTAX_DPB) {
             break;                      /* every bank held: wait for 8 */
         }
         pentax_h264_dbusy |= 1u << k;
-        PENTAX_WR(PENTAX_GPIO(0xD0014100) + 0x40000000ULL +
-                  (hwaddr)k * PENTAX_GPIO(0xD0014108), grey, ysz * 3 / 2);
         PENTAX_RD(work + 0x40 * idx, cpb, sizeof(cpb));
+        len = MIN(ldl_be_p(cpb + 0x18), 4 * MiB);
+        {
+            g_autofree uint8_t *st = g_malloc(len);
+
+            PENTAX_RD(work + ldl_be_p(cpb + 0x14), st, len);
+            if (!pentax_h264_dec_frame(st, len, pic, w, h)) {
+                qemu_log_mask(LOG_UNIMP, "pentax: h264 stream %u not the "
+                              "board's own: grey\n", ldl_be_p(cpb));
+                memset(pic, 0x80, ysz * 3 / 2);
+            }
+        }
+        PENTAX_WR(PENTAX_GPIO(0xD0014100) + 0x40000000ULL +
+                  (hwaddr)k * PENTAX_GPIO(0xD0014108), pic, ysz * 3 / 2);
         stl_be_p(dpb, pentax_h264_dserial++);
         stl_be_p(dpb + 4, 0x1000000);
         memcpy(dpb + 0xC, cpb + 0xC, 8);        /* PTS, DTS */
@@ -920,6 +1149,7 @@ static void pentax_h264_decode(void)
         pentax_h264_q[1][pentax_h264_n[1]++] = idx;
         memmove(pentax_h264_q[0], pentax_h264_q[0] + 1, --pentax_h264_n[0]);
     }
+    cpu_enable_ticks();
 }
 
 static void pentax_h264_encode(void *opaque)
