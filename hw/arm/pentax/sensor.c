@@ -2148,14 +2148,16 @@ static void pentax_fd_scan(const uint8_t *img, uint32_t w, uint32_t h,
  * fourth search; all five per search if the library's tracks need more.
  */
 /*
- * A search is a function of the Y, its size, the step count, the two
- * stages' weaks and phase & 7 alone. A still scene (the colour bars, a
- * DNG) gives the same Y frame after frame, so keep each phase's last
- * candidates and reuse them while all of that is unchanged.
+ * A search is a function of the Y, its size, the step count, the scale
+ * steps at 0x24141C00, the two stages' weaks and phase & 7 alone. A still
+ * scene (the colour bars, a DNG) gives the same Y frame after frame, so
+ * keep each phase's last candidates and reuse them while all of that is
+ * unchanged.
  */
 typedef struct {
     uint8_t *y;
     uint32_t w, h, nsteps;
+    uint16_t st[PENTAX_FD_NS];
     int nw[2];
     PentaxFdWeak wk[2][PENTAX_FD_NW];
     PentaxFdCand c[PENTAX_FD_NC];
@@ -2178,13 +2180,19 @@ static void pentax_ahip_detect(uint32_t nsteps)
     int nc = 0, i, j, nw, nw2, e = phase & 3;
     double cs = cos(ps[e].roll * M_PI / 180), sn = sin(ps[e].roll * M_PI / 180);
     PentaxFdMemo *fm = &memo[phase & 7];
+    uint16_t st[PENTAX_FD_NS];
+    uint32_t ns = MIN(nsteps, PENTAX_FD_NS);  /* the steps the scan reads */
 
     nw = w ? pentax_fd_load(pentax_body->fd_stages[0], wk) : 0;
     if (!nw) {
         return;
     }
     nw2 = pentax_fd_load(pentax_body->fd_stages[ps[e].cls], wk2);
+    for (i = 0; i < ns; i++) {
+        st[i] = pentax_ahip_step(i);
+    }
     if (fm->y && fm->w == w && fm->h == h && fm->nsteps == nsteps &&
+        !memcmp(fm->st, st, ns * sizeof(st[0])) &&
         fm->nw[0] == nw && fm->nw[1] == nw2 &&
         !memcmp(fm->wk[0], wk, nw * sizeof(*wk)) &&
         !memcmp(fm->wk[1], wk2, nw2 * sizeof(*wk2)) &&
@@ -2218,6 +2226,7 @@ static void pentax_ahip_detect(uint32_t nsteps)
     fm->w = w;
     fm->h = h;
     fm->nsteps = nsteps;
+    memcpy(fm->st, st, ns * sizeof(st[0]));
     fm->nw[0] = nw;
     fm->nw[1] = nw2;
     memcpy(fm->wk[0], wk, nw * sizeof(*wk));
