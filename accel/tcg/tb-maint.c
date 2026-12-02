@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "qemu/interval-tree.h"
 #include "qemu/qtree.h"
+#include "qemu/bitmap.h"
 #include "exec/cputlb.h"
 #include "exec/log.h"
 #include "exec/page-protection.h"
@@ -190,7 +191,23 @@ struct PageDesc {
     QemuSpin lock;
     /* list of TBs intersecting this ram page */
     uintptr_t first_tb;
+    /*
+     * The bytes of the page that TBs cover, built after a few writes to
+     * the page and dropped when its TB list changes, so that writes to
+     * data sharing a page with code skip the invalidation walk.
+     */
+    unsigned long *code_bitmap;
+    unsigned int code_write_count;
 };
+
+#define SMC_BITMAP_USE_THRESHOLD 10
+
+static void invalidate_page_bitmap(PageDesc *p)
+{
+    g_free(p->code_bitmap);
+    p->code_bitmap = NULL;
+    p->code_write_count = 0;
+}
 
 void page_table_config_init(void)
 {
@@ -671,6 +688,7 @@ static void tb_remove_all_1(int level, void **lp)
         for (i = 0; i < V_L2_SIZE; ++i) {
             page_lock(&pd[i]);
             pd[i].first_tb = (uintptr_t)NULL;
+            invalidate_page_bitmap(&pd[i]);
             page_unlock(&pd[i]);
         }
     } else {
@@ -700,6 +718,7 @@ static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
     bool page_already_protected;
 
     assert_page_locked(p);
+    invalidate_page_bitmap(p);
 
     tb->page_next[n] = p->first_tb;
     page_already_protected = p->first_tb != 0;
@@ -736,6 +755,7 @@ static void tb_page_remove(PageDesc *pd, TranslationBlock *tb)
     PageForEachNext n1;
 
     assert_page_locked(pd);
+    invalidate_page_bitmap(pd);
     pprev = &pd->first_tb;
     PAGE_FOR_EACH_TB(unused, unused, pd, tb1, n1) {
         if (tb1 == tb) {
@@ -1206,6 +1226,50 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
     page_collection_unlock(pages);
 }
 
+static void build_page_bitmap(PageDesc *p)
+{
+    TranslationBlock *tb;
+    PageForEachNext n;
+
+    p->code_bitmap = bitmap_new(TARGET_PAGE_SIZE);
+    PAGE_FOR_EACH_TB(unused, unused, p, tb, n) {
+        tb_page_addr_t tb_start, tb_last;
+
+        /* as in tb_invalidate_phys_page_range__locked */
+        tb_start = tb_page_addr0(tb);
+        tb_last = tb_start + tb->size - 1;
+        if (n == 0) {
+            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+        } else {
+            tb_start = tb_page_addr1(tb);
+            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+        }
+        tb_start &= ~TARGET_PAGE_MASK;
+        tb_last &= ~TARGET_PAGE_MASK;
+        bitmap_set(p->code_bitmap, tb_start, tb_last - tb_start + 1);
+    }
+}
+
+/* Does a write of [start, start + len) miss every TB of @p? */
+static bool page_write_misses_code(PageDesc *p, ram_addr_t start,
+                                   unsigned len)
+{
+    unsigned off = start & ~TARGET_PAGE_MASK;
+    bool miss = false;
+
+    page_lock(p);
+    if (p->first_tb) {
+        if (!p->code_bitmap &&
+            ++p->code_write_count >= SMC_BITMAP_USE_THRESHOLD) {
+            build_page_bitmap(p);
+        }
+        miss = p->code_bitmap &&
+               find_next_bit(p->code_bitmap, off + len, off) >= off + len;
+    }
+    page_unlock(p);
+    return miss;
+}
+
 /*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
@@ -1216,7 +1280,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
 {
     PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
 
-    if (p) {
+    if (p && !page_write_misses_code(p, start, len)) {
         ram_addr_t last = start + len - 1;
         struct page_collection *pages = page_collection_lock(start, last);
 
