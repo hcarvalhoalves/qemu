@@ -90,7 +90,15 @@ static const PentaxBody k1ii_body = {
     .sd2 = true,
     .lcd_focus = 1 * 72 + 6 * 8 + 7 + 1,    /* frame 1 byte 6 bit 7 */
     /*
-     * No timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
+     * Timer ch4 (IRQ 0x84): ReleaseDriveService's 100 us drive tick
+     * (FUN_4035d790: ctrl 0x1002, reload 27 x 100 - 1; listener
+     * FUN_40577a34 posts drive flag 1), which runs the mirror and
+     * charge motors (drive.c). It runs only while the task drives.
+     */
+    .tmr_irqs = 1u << 4,
+    .drive = true,
+    /*
+     * No other timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
      * before any ch2 traffic, no LV EXIU pulse; the JPEG rate passes also
      * ask for 1/8 sizes, but its rate control was verified with full-size
      * counts.

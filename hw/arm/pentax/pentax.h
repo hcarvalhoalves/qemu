@@ -141,6 +141,7 @@ typedef struct PentaxBody {
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
     bool sd2;               /* second card slot behind SdBusSwitch */
     uint8_t board_id;       /* KP board-ID straps (io.c); 0 = not driven */
+    bool drive;             /* mirror and charge motors (drive.c) */
     PentaxCis cis;
 } PentaxBody;
 
@@ -228,6 +229,10 @@ uint8_t pentax_afppu_xfer(uint8_t out);
 void pentax_exiu_pulse(int ch);
 void pentax_exiu_input(int ch, bool old, bool new);
 void pentax_kbd_init(void);
+
+/* drive.c: the release drive's motors and cam switches */
+void pentax_drive_sync(hwaddr pa);
+uint32_t pentax_drive_gpio(hwaddr pa, uint32_t word);
 
 /* nand.c: Denali NAND, DMA ch0 */
 uint32_t pentax_nand_rd(hwaddr pa, uint32_t val);

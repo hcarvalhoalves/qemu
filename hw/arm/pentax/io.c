@@ -670,7 +670,7 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
             word = (word & ~0x20u) | (PENTAX_LENS_C & 2 ? 0x20 : 0);
         }
     }
-    return word;
+    return pentax_drive_gpio(pa, word);
 }
 
 /* ---- A's "DPU" power/IO expander on MFS ch1 CSIO, CS = GPIO 0xD0002038 bit2

@@ -15,33 +15,34 @@
  *    so the GUI started in mode 1, not language select. The launcher now
  *    runs the first-boot setup once on a new NAND (keys/BODY-first-boot.keys)
  *    and the firmware saves the flags itself at the main-switch-off.
- * 4. Shutter open/close (live view). ReleaseService PermitShutterOpen
- *    FUN_4026232c / PermitShutterClose FUN_402623d0 (r0 = this) set state
- *    +0x3b = 4 / 5 and tail-call the drive request (b 0x4057c12c at
- *    0x402623b4, b 0x4057c140 at 0x40262448); the caller then waits for flag
- *    0x100 / 0x200, which the listener FUN_40261a68 sets on drive events
- *    0x400007 / 0x400008 (and clears +0x3b). At the branch the plugin calls
- *    the listener instead: r0 = this, r1 = event, r2 = 0; it returns to the
- *    permit's caller through the untouched lr. ponytail: the shutter opens
- *    and closes instantly (no motor, encoder or timer IRQ 0x84); upgrade
- *    with reload-timer IRQs plus encoder toggles on 0xD000200C b7 /
- *    0xD0002018 b1.
- * 5. Still capture (Space in viewfinder mode). ReleaseService drive events
- *    (listener FUN_40261a68, r0 = this from any Permit entry 0x402620d0 /
- *    0x40262040 / 0x4026232c / 0x402623d0) are posted instead
- *    of driving the mirror and shutter:
- *      PermitMirrorUp's request FUN_4057b5dc   -> 0x400001
+ * 4. Shutter open/close (live view): KP only (below). The K-1 II's
+ *    ReleaseDriveService task (FUN_4057fe10) drives them itself on the
+ *    board's motors and cam switches (hw/arm/pentax/drive.c, reload timer
+ *    ch4's 100 us drive tick): PermitShutterOpen FUN_4026232c /
+ *    PermitShutterClose FUN_402623d0 set state +0x3b = 4 / 5 and tail-call
+ *    the drive request (b 0x4057c12c at 0x402623b4, b 0x4057c140 at
+ *    0x40262448); the task posts drive events 0x400007 / 0x400008 to the
+ *    listener FUN_40261a68 (r0 = this, r1 = event, r2 = arg), which sets
+ *    the flag 0x100 / 0x200 the caller waits for.
+ * 5. Still capture (Space in viewfinder mode). The K-1 II's drive task runs
+ *    the mirror up and down on drive.c's motors and posts 0x400001 /
+ *    0x400002 itself; it also ends the sequence (the shared release phase
+ *    0x0120FC01 to 6, then 0 and "Sequence request" 0x71 with 0 to A,
+ *    FUN_4057F8A8 / FUN_40579890), which image A's AF waits for. What is
+ *    still posted instead of driven (listener FUN_40261a68, r0 = this
+ *    saved at PermitExposure's entry 0x40262040):
  *      PermitExposure's request FUN_4057beb8   -> 0x400004
- *      PermitMirrorDown FUN_40262200's request -> 0x400002 in place of
- *        its post of drive-task flag 0x10 (bl at 0x4057c0e8); the permit
- *        body runs (state +0x3b = 3)
  *      CaptureBayer waits (FUN_4067b8f0) at lr 0x4038a82c -> 0x400005,
- *      at lr 0x4038a8ec -> 0x400018 (the listener returns past the wait).
- *    Also: ReleaseCheck FUN_402bd9b8 (r4 = this) gets its gate bytes
- *    +0xf0 / +0xf1 cleared at 0x402bdb14, so it takes the release path
+ *      at lr 0x4038a8ec -> 0x400018 (the listener returns past the wait;
+ *      the drive tick FUN_40577a34 posts both once the exposure request
+ *      has run, +0x538 / +0x3d5).
+ *    Also: ReleaseCheck FUN_402bd9b8 (r4 = this) gets its gate byte +0xf0
+ *    cleared at 0x402bdb14 while A has no AF, so it takes the release path
  *    (f1 | f0 != 1; copied from A's CpuCoreState, FUN_402be248: f0 = state
  *    bit 0x21, byte 4 bit 7; f1 = bit 0x26, set in live view, where the
- *    path then waits for +0xe8 at 0x402bdc38). f0 is A's release lock: with
+ *    path then waits for +0xe8 at 0x402bdc38, which the drive task's
+ *    events now give: an MF live-view still with af=1 releases and leaves
+ *    live view without the +0xf1 clear). f0 is A's release lock: with
  *    AF (machine af=1) A clears it once focused in AF-S focus-priority and
  *    in MF, and keeps it set while it cannot focus (FACT, traced), so f0 is
  *    cleared only while A has no AF (AfAccessor 0x40185a04 -> +0xdb2 = 2,
@@ -54,18 +55,10 @@
  *    CC-comm +0xf6, 0x40092160); A's 24 Hz tick FUN_40001aec then takes the
  *    in-sequence branch (FUN_40001a54 tests bit 6) and stops scanning
  *    keys until the sequence ends; A then clears +0xf6 and replies 0x71
- *    (FUN_40092004). The skipped drive task ends the sequence: it sets
- *    the shared release phase (0x0120FC01, shared variable 0x69) to 6 once the
- *    mirror is down, then to 0 and sends A 0x71 with 0 (FUN_4057F8A8,
- *    FUN_40579890). Image A's AF (af=1) waits for phase 6 to end its own
- *    release sequence (AfAccessor +0x109 / +0x10D, FUN_4003D06C), and
- *    until then runs no AF: AF stopped after the first still. So the
- *    mirror-down hook writes phase 6, and back in CaptureBayer B sleeps
- *    SEQ_SETTLE_MS and runs ReleaseService's own sequence end
- *    FUN_402622E8 (phase 0, 0x71 with 0), see mdn_ret_hit.
- *    ponytail: mirror and exposure complete instantly and the release
- *    gate is forced; upgrade with reload-timer IRQs (A's 1 ms tick, which
- *    should clear the gate) plus the encoder inputs.
+ *    (FUN_40092004). Image A's AF (af=1) waits for phase 6 to end its own
+ *    release sequence (AfAccessor +0x109 / +0x10D, FUN_4003D06C).
+ *    ponytail: the exposure completes instantly; upgrade with the shutter
+ *    magnets and the drive task's exposure timing (FUN_4057beb8).
  * 6. (gone) No auto power off: TriggerShutDown 0x404B41B0 returned at once
  *    for cause 1; the same first-boot setup sets Auto Power Off = Off.
  * 7. Exposure report, to the board's mechanism mock 0x1F000000 (sensor.c,
@@ -99,7 +92,8 @@
  *    io.c) is not 0; the board reads 0x0F, a production KP's (with board-id=0
  *    LiveViewService and CaptureBayer skip the mechanics, +0x17e set by
  *    FUN_4092ea7c, and none of the KP drive hooks runs).
- *    Job 5 (capture), KP, as on the K-1 II: PermitMirrorUp 0x403552e8 /
+ *    Job 5 (capture), KP, posted as the K-1 II's were before its drive
+ *    model (drive.c): PermitMirrorUp 0x403552e8 /
  *    request FUN_4035b108 -> 0x400001, PermitExposure 0x403554f8 / request
  *    FUN_4035b274 -> 0x400004, PermitMirrorDown 0x403555b0's request
  *    FUN_4035b378 -> 0x400002 in place of its post (b at 0x4035b3e8),
@@ -147,9 +141,9 @@ enum { SHO, SHC, SHO_B, SHC_B, MUP, EXPO, MDN, WAIT, RGATE, PMUP, PEXP,
  * hooked on that firmware (see the KP paragraph above for why).
  */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0x4026232c, 0x402623d0, 0x402623b4, 0x40262448,
-      0x4057b5dc, 0x4057beb8, 0x4057c0e8, 0x4067b8f0, 0x402bdb14, 0x402620d0,
-      0x40262040, 0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
+    { [EXPO] = 0x4057beb8, [WAIT] = 0x4067b8f0, 0x402bdb14,
+      [PEXP] = 0x40262040,
+      0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
     { [SHO] = 0x40355690, [SHO_B] = 0x40355718,
       [MUP] = 0x4035b108, 0x4035b274, 0x4035b3e8, 0x40741154,
       [PMUP] = 0x403552e8, 0x403554f8,
@@ -171,10 +165,9 @@ static const char *const fnname[NFN] = {
     "PMUP", "PEXP", "CAPT", "LVAE", "LVS1", "LVS2",
 };
 static const uint32_t fnsum[2][NFN + 5] = {
-    { 0xeb9b90df, 0xf282ea9f, 0x29b5d329, 0xeb9f86ca,
-      0xedfc5c80, 0x723e63b3, 0x74f089cf, 0x4e332c0a, 0x00b3fa9d, 0xd11ad63a,
-      0xd65e6655, 0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664,
-      0x228b10ba, 0x6ba2c30c, 0x3cfcc6be, 0xd6d0b173 },
+    { [EXPO] = 0x723e63b3, [WAIT] = 0x4e332c0a, 0x00b3fa9d,
+      [PEXP] = 0xd65e6655,
+      0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664 },
     { 0xeb9b90df, 0xf282ea9f, 0xa63e2008, 0,
       0x25910d81, 0xacef8304, 0x3549a89a, 0x4e332c0a, 0xdb96b52e, 0x800b9d4b,
       0xd65e6655, 0xc5668372, 0xede1d0d1, 0xbc27c260, 0xbc27c260,
@@ -206,12 +199,10 @@ static const struct {
     uint64_t ret[5];
     uint32_t sleep, end;
 } mdn[2] = {
-    { { 0x4038802c, 0x403897bc, 0x4038a97c, 0x4038b3cc },
-      0x4067ab8c, 0x402622e8 },
+    { { 0 } },                  /* K-1 II: the drive task ends it */
     { { 0x40931764, 0x409335dc, 0x40934ba8, 0x40935614, 0x40934b2c },
       0x4074036c, 0x4035564c },
 };
-#define REL_PHASE 0x0120fc01u
 #define SEQ_SETTLE_MS 10
 static int seq_end;
 static struct qemu_plugin_register *rg[8];
@@ -279,7 +270,6 @@ static void hit(unsigned int vcpu, void *ud)
         if ((rdm(rdm(0x40185a04) + 0xdb0) >> 16 & 0xff) == 2) {
             wrm(rd(6) + 0xf0, &f, 1);
         }
-        wrm(rd(6) + 0xf1, &f, 1);
         return;
     }
     if (fn >= CAPT) {
@@ -331,14 +321,7 @@ static void hit(unsigned int vcpu, void *ud)
         return;
     }
     if (fn == MDN) {
-        /* in the request: this is ReleaseService, saved by PMUP / PEXP */
-        if (mdl == 0) {
-            uint8_t ph = 6;     /* the drive task's "mirror down" phase */
-
-            wrm(REL_PHASE, &ph, 1);
-            wr(4, fnpc[MDN] + 4);   /* K-1 II: a bl, return after it */
-        }
-        seq_end = 2;
+        seq_end = 2;    /* KP: in the request, this saved by PMUP / PEXP */
     }
     if (fn >= SHO_B && fn <= WAIT) {
         static const uint32_t ev[] = { 0x400007, 0x400008, 0x400001,
@@ -349,14 +332,15 @@ static void hit(unsigned int vcpu, void *ud)
             "k1hle: drive event %06x%s\n", e, fn == SHO_B ? " (shutter open)"
             : fn == SHC_B ? " (shutter close)" : "");
 
-        if (fn == SHC_B || fn == MDN) {
+        if (fn == MDN) {
             /*
-             * The skipped drive-task branches (flag 0x100 shutter close,
-             * 0x10 mirror down) drop port 0x7e, 0xD000202C bit 7; the
-             * next aperture drive FUN_4057fb8c raises it and waits for the
-             * ack the board starts on that edge (0x4057fbe8).
-             * ponytail: only this output; the branches' Mtos/Stom
-             * handshake and state +0x12c are not replayed.
+             * KP: the skipped drive-task branch (mirror down) drops port
+             * 0x7e, 0xD000202C bit 7, as the K-1 II's does (its flag 0x10
+             * and 0x100 branches); the next aperture drive raises it and
+             * waits for the ack the board starts on that edge (K-1 II
+             * FUN_4057fb8c, 0x4057fbe8).
+             * ponytail: only this output; the branch's Mtos/Stom
+             * handshake and drive state are not replayed.
              */
             uint32_t p = rdm(0xd000202c) & ~0x80u;
 
@@ -377,14 +361,14 @@ static void hit(unsigned int vcpu, void *ud)
 }
 
 /*
- * Back in CaptureBayer after the posted mirror-down: call what the skipped
- * drive task does at its end (FUN_4057F8A8 / FUN_40579890), B's own
- * FUN_402622E8: phase 0 and "Sequence request" 0x71 with 0 to A, after
- * SEQ_SETTLE_MS in phase 6. Image A's AF ends its release sequence on
- * phase 6 (FUN_4003D06C -> FUN_4003C60C) and needs the 0x71 to drop its
- * sequence flag (CC-comm +0xF6 bit 6), or it starts the sequence again.
- * Each call returns to the hooked instruction (lr = its address).
- * ponytail: a fixed settle time; the phases 1-5 are not written.
+ * KP: back in CaptureBayer after the posted mirror-down: call what the
+ * skipped drive task does at its end (K-1 II FUN_4057F8A8 / FUN_40579890),
+ * ReleaseService's sequence end (K-1 II FUN_402622E8): phase 0 and
+ * "Sequence request" 0x71 with 0 to A, after SEQ_SETTLE_MS. A needs the
+ * 0x71 to drop its sequence flag (CC-comm +0xF6 bit 6), or it starts the
+ * sequence again. Each call returns to the hooked instruction (lr = its
+ * address).
+ * ponytail: a fixed settle time; the phases 1-6 are not written.
  */
 static void mdn_ret_hit(unsigned int vcpu, void *ud)
 {

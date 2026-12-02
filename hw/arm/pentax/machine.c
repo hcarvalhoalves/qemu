@@ -186,6 +186,7 @@ static void pentax_win_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t cs0 = pentax_d0 ? PENTAX_GPIO(0xD0002038) : 0;
 
     pentax_af_sync(pa, true);
+    pentax_drive_sync(pa);
     stn_le_p(w->mem + addr, size, val);
     pentax_af_wr(pa);
     pentax_display_wr(w, addr, pa, val);
