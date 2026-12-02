@@ -145,8 +145,12 @@ static const PentaxBody kp_body = {
      * (StartupMode at 5.3 s, was 0.38 s); the K-1 II has never had timer
      * IRQs and its verified runs depend on that. Widen when a firmware
      * wait needs another channel.
+     * Ch4 is ReleaseDriveService's 1 ms drive tick (reload 0x6977, ISR
+     * FUN_40370840 for IRQ 0x84, timer object +0x74) and ch0 its curtain
+     * timer (IRQ 0x80, +0x60), which run the mirror motor (drive.c).
      */
-    .tmr_irqs = 1u << 3,
+    .tmr_irqs = 1u << 0 | 1u << 3 | 1u << 4,
+    .drive = 2,
     /*
      * The port init (lr 0x40313acc) writes the SRIC CS 0 and the SRIC
      * driver raises it (lr 0x4036596c) only after the MCU start-up

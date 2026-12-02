@@ -96,7 +96,7 @@ static const PentaxBody k1ii_body = {
      * charge motors (drive.c). It runs only while the task drives.
      */
     .tmr_irqs = 1u << 4,
-    .drive = true,
+    .drive = 1,
     /*
      * No other timer IRQs, SRIC CS driven high by the port init (lr 0x4021abcc)
      * before any ch2 traffic, no LV EXIU pulse; the JPEG rate passes also
