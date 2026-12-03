@@ -236,7 +236,8 @@ static void pentax_lcd_frame(void *opaque)
  * main-layer pixel above the level is drawn in that colour while the
  * period's first half runs. ponytail: which field is on and which off is
  * not known (equal here); the low alarm (+0x310 [31:16], +0x320/+0x324)
- * is never enabled (low level 0) and not drawn.
+ * is enabled with the alert (+0x320 reads 0xE1000001) but its level is 0,
+ * so no pixel is below it; it is not drawn.
  * ponytail: NV12 only, every area and the main layer are placed at (0,0),
  * and the plane order (osd-top) and the forced-black bit 0x200C5410 bit 0
  * (honor-force) are unverified knobs. Upgrade: area positions.

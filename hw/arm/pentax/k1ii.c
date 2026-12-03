@@ -101,7 +101,7 @@ static const PentaxBody k1ii_body = {
     .sd2 = true,
     .x_contact = true,
     .gps = true,
-    .lcd_focus = 1 * 72 + 6 * 8 + 7 + 1,    /* frame 1 byte 6 bit 7 */
+    .seg_lcd = true,
     /*
      * Timer ch4 (IRQ 0x84): ReleaseDriveService's 100 us drive tick
      * (FUN_4035d790: ctrl 0x1002, reload 27 x 100 - 1; listener

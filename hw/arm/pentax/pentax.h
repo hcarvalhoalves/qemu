@@ -146,7 +146,7 @@ typedef struct PentaxBody {
     uint16_t raw_w, raw_h;              /* its raw frame (the colour bars) */
     uint32_t fd_stages[2];  /* AHFD stage lists (ROM): frontal, yaw 45 */
     uint16_t thermistor;    /* ADC unit 0 ch 3 (0x2C01001C): 25 C */
-    uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
+    bool seg_lcd;           /* K-1 II VF segment LCD and 0x06 maps (io.c) */
     bool sd2;               /* second card slot behind SdBusSwitch */
     bool x_contact;         /* X contact on 0xD0002004 bit 5 (drive.c) */
     bool gps;               /* built-in GPS behind the sub-MCU (io.c) */

@@ -52,17 +52,17 @@
  * without requesting them (no TX in that window, verified), so the MCU
  * pushes them when the handshake ends. Requests (FUN_4032c0e4, table
  * 0x40a52d9c) are cmd-only frames answered with the same cmd.
- * B's own commands 0x01 (8 bytes, DspStateToCpuService), 0x05 (5) and
- * 0x06 (64 bytes, five segments, CpuSilcdControlInformationService, likely
- * the top LCD) are not answered: B's RX table (0x40a52a7a) gives an MCU
- * frame of these cmds length 0, and B's handler for one re-sends its data
- * (0x06: FUN_40259d94 -> FUN_403ad3d0 offers it to listeners, else sends
- * the 64-byte buffer again), so it is the MCU asking for B's state, not an
- * ack. Answering each with that frame (verified) made B re-send all three
- * at every 130 ms CpuComm slot; 0x06's five segments filled the slot, the
- * LV aperture commands (0x07) waited about 1 s each and an LV still never
- * started. Unanswered, B sends 0x01 at a state change and 0x06 eight times
- * in a boot plus LV.
+ * B's own commands 0x01 (8 bytes, DspStateToCpuService), 0x05 (5) and 0x06
+ * (64 bytes, five segments, CpuSilcdControlInformationService, the
+ * viewfinder's superimposed AF points, see pentax_si_rx) are not answered:
+ * B's RX table (0x40a52a7a) gives an MCU frame of these cmds length 0, and
+ * B's handler for one re-sends its data (0x06: FUN_40259d94 -> FUN_403ad3d0
+ * offers it to listeners, else sends the 64-byte buffer again), so it is the
+ * MCU asking for B's state, not an ack. Answering each with that frame
+ * (verified) made B re-send all three at every 130 ms CpuComm slot; 0x06's
+ * five segments filled the slot, the LV aperture commands (0x07) waited
+ * about 1 s each and an LV still never started. Unanswered, B sends 0x01 at
+ * a state change and 0x06 eight times in a boot plus LV.
  * ponytail: instant MCU; byte mode (block size 1, FUN_402926f0 first branch)
  * is not modelled (B picks 16-byte blocks before the handshake).
  *
@@ -409,6 +409,60 @@ static void pentax_gps_control(const uint8_t *rx)
     pentax_gps_tick(NULL);
 }
 
+/*
+ * Sub-MCU 0x06, CpuSilcdControlInformationService (K-1 II): the in-finder
+ * superimpose LCD (B's factory names the service m_pcCpuSiService in
+ * SilcdTest.cpp; its "SUPERIMPOSE ALL ON" test FUN_40510a64 sends through
+ * it). FACT (B's pattern builder FUN_4091368c, bit masks of GuiModeTool
+ * FUN_40608f7c: point i = bit 26 - i for i < 27, 27 = the second word's
+ * bit 0, 28-32 = bits 31-27): each of the 33 AF points owns two bits of
+ * bytes 4-12 (table below, byte << 8 | mask); the builder sets both. F
+ * (settings diffs, keys= scripts): Tv, Av, ISO, EV and the mode dial leave
+ * the payload unchanged; a half-press in M sets the odd-numbered bit of every
+ * point (bytes 4-12 4A AA AA AA AA EA AA AB AA) and its end clears them.
+ * Bytes 0-3, byte 4 bits 5-7, byte 9 bit 6, byte 11 bits 0-1 and bytes
+ * 13-14 (idle 00 08 00 80 40 .. 40 .. 03 .. 80 08) are not traced; bytes
+ * 15-63 stayed 0. The KP's B sent no 0x06 in the same runs.
+ * Each new payload logs a pentax-si: line, one character per point in this
+ * order: '.' off, 'o' the odd bit (the half-press one), 'x' the even bit,
+ * '#' both.
+ */
+static const uint16_t pentax_si_point[33] = {
+    0x618, 0x706, 0x801, 0xA30, 0xB0C, 0x660, 0x718, 0x806, 0xAC0, 0xB30,
+    0x501, 0x760, 0x818, 0x903, 0xBC0, 0x506, 0x601, 0x860, 0x90C, 0xA03,
+    0x518, 0x606, 0x701, 0x930, 0xA0C, 0x418, 0xC03, 0x560, 0xCC0, 0x401,
+    0xC30, 0x406, 0xC0C,
+};
+
+static void pentax_si_rx(const uint8_t *f)
+{
+    static uint8_t d[65], last[64];
+    char pts[34];
+    int i;
+
+    if (f[1] > 4) {
+        return;
+    }
+    memcpy(d + f[1] * 13, f + 2, 13);
+    if (f[1] != 4 || !memcmp(d, last, 64)) {
+        return;
+    }
+    memcpy(last, d, 64);
+    for (i = 0; i < 33; i++) {
+        unsigned b = pentax_si_point[i] >> 8, m = pentax_si_point[i] & 0xFF;
+        /* mask 1: a split pair, bit 0 here and bit 7 of the next byte */
+        bool odd = m == 1 ? d[b + 1] & 0x80 : d[b] & m & 0xAA;
+        bool even = d[b] & m & 0x55;
+
+        pts[i] = odd && even ? '#' : odd ? 'o' : even ? 'x' : '.';
+    }
+    pts[33] = 0;
+    qemu_log("pentax-si: %.3f s AF points %s bytes %02x%02x%02x%02x %02x %02x "
+             "%02x %02x%02x\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+             pts, d[0], d[1], d[2], d[3], d[4] & 0xE0, d[9] & 0x40,
+             d[11] & 0x03, d[13], d[14]);
+}
+
 /* A boot loader byte: the reply is clocked out as B's byte comes in */
 static uint8_t pentax_mcu_fwup_xfer(uint8_t out)
 {
@@ -743,6 +797,9 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
             if (pentax_mcu.rx[0] == 0x7E) {
                 pentax_gps_control(pentax_mcu.rx);
             }
+            if (pentax_mcu.rx[0] == 0x06 && pentax_body->seg_lcd) {
+                pentax_si_rx(pentax_mcu.rx);
+            }
             if (pentax_mcu.rx[0] == 0x7F && pentax_mcu.rx[2]) {
                 /* FirmwareUpdateRequest: into the boot loader */
                 qemu_log("pentax-mcu: %.3f s firmware update request %u\n",
@@ -981,23 +1038,122 @@ uint8_t pentax_lens_xfer(uint8_t out)
 }
 
 /*
- * ---- A's segment LCD (K-1 II, PentaxBody.lcd_focus) ----------------------
+ * ---- A's segment LCD (K-1 II, PentaxBody.seg_lcd) -------------------------
  * StatusLcdDriver (FUN_400205cc) bit-bangs a CCB-style serial LCD driver:
  * data GPIO 0xD0002034 bit 7, clock bit 6 (sampled on the rising edge, LSB
  * first), CE = DPU reg 4 bit 2. With CE low it sends the address 0x41, then
  * with CE high one 72-bit frame (7 segment bytes, a 0, a trailer whose bits
  * 6-7 = 0, 2, 1, 3 name the frame 0-3); CE falling latches it. The image
- * (27 bytes at driver +0x10) goes to the frames in order (FUN_4002099c), so
- * its byte 13 bit 7, which AfAccessor FUN_40029AE0 sets while in focus (also
- * StatusLcdDisplay's copy, 0x0D80 at 0x40111BE0), is frame 1 byte 6 bit 7.
- * A change of that bit logs a pentax-vf: line (F: on with the AF beep, off
- * when the half-press ends). Frames 2-3 change about 8 times a second.
- * ponytail: no picture of the panels; the rest of the segment map is not
- * traced.
+ * (27 bytes at driver +0x10, a copy of StatusLcdDisplay's +8 by
+ * FUN_400c86c0) goes to the frames in order (FUN_4002099c): bytes 0-6 frame
+ * 0, 7-13 frame 1, 14-20 frame 2 (byte 20's low nibble), the rest frame 3
+ * shifted by a nibble. Only bytes 0-15 are the picture (FUN_400c8670 clears
+ * them; 16-26 are the object's next fields, a counter among them, so frames
+ * 2-3 change about 8 times a second).
+ * Segment map (FACT, A's setters FUN_400c8144 / FUN_400c836c / FUN_400c82f4
+ * / FUN_400c8444 and fonts 0x40111AC2..0x40111B45; field use F, settings
+ * diffs in M and P): a digit is one byte, a = 0x20 (0x02 in bytes 0-1),
+ * other bits per font, one bit of each byte kept for an icon:
+ *   bytes 0-3: ISO (100, 200, 400), or EV compensation while E is held
+ *     (byte 1 the sign: 0x0D with +0.3 / +0.7, INF '+'); byte 3 bit 2 the
+ *     decimal point; byte 2 bit 2 on while ISO or E is held; byte 4 bits 3
+ *     and 0 leading 1s (FUN_400c45e4)
+ *   bytes 5-7: Tv's denominator (125, 160, 200, 500); byte 7 bit 5 a
+ *     leading 1 (0x720)
+ *   bytes 9-10: Av (80, 90, 10, 63 = F8.0 F9.0 F10 F6.3); byte 10 bit 1
+ *     the decimal point
+ *   bytes 11-12: the exposure scale (tables 0x40111B55..0x40111B85)
+ *   byte 13 bit 7: in focus (AfAccessor FUN_40029AE0; StatusLcdDisplay's
+ *     copy, 0x0D80 at 0x40111BE0)
+ * Icon ids (byte << 8 | mask) are the u16 table 0x40111B94..0x40111BEE.
+ * A change of bytes 0-15 logs a decoded pentax-vf: line, the in-focus bit
+ * its own (F: on with the AF beep, off when the half-press ends), once the
+ * next burst starts (A sends the changed frames in order; frames 2-3 change
+ * about 8 times a second, so within about 125 ms), stamped with the
+ * burst's last frame.
+ * ponytail: a log line, no picture; icon names not traced (raw bytes).
  */
 static uint8_t pentax_lcd_in[9], pentax_lcd_fr[4][9];
-static unsigned pentax_lcd_n;
+static unsigned pentax_lcd_n, pentax_lcd_f = 4;  /* bits in, last frame */
 static uint32_t pentax_lcd_gpio;
+static double pentax_lcd_t;                     /* its time, s */
+
+/* The segment patterns of 0-9 per digit byte (A's fonts) and the kept bit */
+static const struct {
+    uint8_t font[10], keep;
+} pentax_lcd_digit[16] = {
+#define F_ISO_HI { 0xF5, 0x90, 0x7C, 0xF8, 0x99, 0xE9, 0xED, 0xB1, 0xFD, 0xF9 }
+#define F_ISO_LO { 0xFA, 0x90, 0x79, 0xF1, 0x93, 0xE3, 0xEB, 0xB2, 0xFB, 0xF3 }
+#define F_TV     { 0x5F, 0x50, 0xC7, 0xD6, 0xD8, 0x9E, 0x9F, 0x5C, 0xDF, 0xDE }
+#define F_AV     { 0x7D, 0x50, 0xE5, 0xF4, 0xD8, 0xBC, 0xBD, 0x5C, 0xFD, 0xFC }
+    [0] = { F_ISO_HI, 0x02 }, [1] = { F_ISO_HI, 0x02 },
+    [2] = { F_ISO_LO, 0x04 }, [3] = { F_ISO_LO, 0x04 },
+    [5] = { F_TV, 0x20 }, [6] = { F_TV, 0x20 }, [7] = { F_TV, 0x20 },
+    [9] = { F_AV, 0x02 }, [10] = { F_AV, 0x02 },
+};
+
+static char pentax_lcd_char(int i, uint8_t b)
+{
+    uint8_t v = b & ~pentax_lcd_digit[i].keep;
+    int d;
+
+    for (d = 0; d < 10; d++) {
+        if (v == pentax_lcd_digit[i].font[d]) {
+            return '0' + d;
+        }
+    }
+    return !v ? ' ' : i == 1 && v == 0x0D ? '+' : i == 1 && v == 0x08 ? '-'
+                    : '?';
+}
+
+/* the image after a burst of frames (sent in frame order) */
+static void pentax_lcd_log(void)
+{
+    static uint8_t last[16];
+    uint8_t im[16];
+    char iso[8], tv[5], av[5];
+    char *p;
+    int i;
+
+    memcpy(im, pentax_lcd_fr[0], 7);
+    memcpy(im + 7, pentax_lcd_fr[1], 7);
+    memcpy(im + 14, pentax_lcd_fr[2], 2);
+    if (!memcmp(im, last, 16)) {
+        return;
+    }
+    if ((im[13] ^ last[13]) & 0x80) {
+        qemu_log("pentax-vf: %.3f s in focus %s\n", pentax_lcd_t,
+                 im[13] & 0x80 ? "on" : "off");
+    }
+    memcpy(last, im, 16);
+    p = iso;
+    *p++ = im[4] & 0x08 ? '1' : ' ';
+    *p++ = im[4] & 0x01 ? '1' : ' ';
+    for (i = 0; i < 4; i++) {
+        *p++ = pentax_lcd_char(i, im[i]);
+        if (i == 2 && im[3] & 0x04) {
+            *p++ = '.';
+        }
+    }
+    *p = 0;
+    tv[0] = im[7] & 0x20 ? '1' : ' ';
+    for (i = 0; i < 3; i++) {
+        tv[1 + i] = pentax_lcd_char(5 + i, im[5 + i]);
+    }
+    tv[4] = 0;
+    p = av;
+    *p++ = pentax_lcd_char(9, im[9]);
+    if (im[10] & 0x02) {
+        *p++ = '.';
+    }
+    *p++ = pentax_lcd_char(10, im[10]);
+    *p = 0;
+    qemu_log("pentax-vf: %.3f s Tv [%s] Av [%s] ISO/EV [%s] scale %02x%02x "
+             "bytes %02x%02x%02x%02x%02x %02x%02x%02x%02x %02x %02x%02x%02x\n",
+             pentax_lcd_t, tv, av, iso,
+             im[11], im[12], im[0], im[1], im[2], im[3], im[4], im[5], im[6],
+             im[7], im[8], im[10], im[13], im[14], im[15]);
+}
 
 static void pentax_lcd_clk(uint32_t v)
 {
@@ -1011,20 +1167,16 @@ static void pentax_lcd_clk(uint32_t v)
 static void pentax_lcd_ce(bool rise)
 {
     unsigned dd = pentax_lcd_in[8] >> 6, f = (dd & 1) << 1 | dd >> 1;
-    unsigned fb = pentax_body->lcd_focus - 1;
-    bool was;
 
-    if (rise || pentax_lcd_n != 72 ||
-        !memcmp(pentax_lcd_fr[f], pentax_lcd_in, 9)) {
-        goto out;
+    if (!rise && pentax_lcd_n == 72 &&
+        memcmp(pentax_lcd_fr[f], pentax_lcd_in, 9)) {
+        if (f <= pentax_lcd_f) {
+            pentax_lcd_log();           /* a new burst: the last one's end */
+        }
+        memcpy(pentax_lcd_fr[f], pentax_lcd_in, 9);
+        pentax_lcd_f = f;
+        pentax_lcd_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
     }
-    was = pentax_lcd_fr[fb / 72][fb % 72 / 8] >> (fb % 8) & 1;
-    memcpy(pentax_lcd_fr[f], pentax_lcd_in, 9);
-    if (was != (pentax_lcd_fr[fb / 72][fb % 72 / 8] >> (fb % 8) & 1)) {
-        qemu_log("pentax-vf: %.3f s in focus %s\n", qemu_clock_get_ns(
-                 QEMU_CLOCK_VIRTUAL) / 1e9, was ? "off" : "on");
-    }
-out:
     memset(pentax_lcd_in, 0, sizeof(pentax_lcd_in));
     pentax_lcd_n = 0;
 }
@@ -1041,7 +1193,7 @@ uint8_t pentax_dpu_xfer(uint8_t out)
         if (r == 0x18 && pentax_dpu_regs[r] & ~out & 0x10) {
             pentax_lens_pos = 0;                /* RES falls */
         }
-        if (r == 4 && pentax_body->lcd_focus &&
+        if (r == 4 && pentax_body->seg_lcd &&
             (pentax_dpu_regs[r] ^ out) & 0x04) {
             pentax_lcd_ce(out & 0x04);
         }
@@ -1317,7 +1469,7 @@ void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0)
         ((cs0 ^ PENTAX_GPIO(0xD0002038)) & 0x04)) {
         pentax_dpu_pos = 0;             /* DPU chip select edge */
     }
-    if (pa == 0xD0002034 && pentax_body->lcd_focus) {
+    if (pa == 0xD0002034 && pentax_body->seg_lcd) {
         pentax_lcd_clk(val);
     }
     if ((pa & ~3ULL) == 0xD0002044) {
