@@ -44,7 +44,7 @@
  * this module is split off from cpu-timers because the icount part
  * is TCG-specific, and does not need to be built for other accels.
  */
-static bool icount_sleep = true;
+bool icount_sleep = true;
 bool icount_vcpu_waiting;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
