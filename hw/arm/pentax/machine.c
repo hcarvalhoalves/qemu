@@ -319,6 +319,10 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
     int n;
 
     pentax_body = body;
+    if (pentax_gps_fix && !body->gps) {
+        warn_report("pentax: gps= has no effect: this body has no built-in "
+                    "GPS (K-1 II only)");
+    }
     if (!body->board_id || pentax_board_id == 0xFF) {
         pentax_board_id = body->board_id;
     }
@@ -667,19 +671,23 @@ static char *pentax_get_gps(Object *obj, Error **errp)
 static void pentax_set_gps(Object *obj, const char *v, Error **errp)
 {
     double p[3] = { 0, 0, 0 };
-    char *end = (char *)v;
-    int i;
+    const char *s = v;
+    char *end;
+    int n = 0;
 
-    for (i = 0; i < 3; i++) {
-        p[i] = g_ascii_strtod(end, &end);
-        if (*end != ':') {
+    for (;;) {
+        p[n] = g_ascii_strtod(s, &end);
+        if (end == s || !isfinite(p[n++]) || *end != ':' || n == 3) {
             break;
         }
-        end++;
+        s = end + 1;
     }
-    if (*end || i < 1 || fabs(p[0]) > 90 || fabs(p[1]) > 180) {
+    /* altitude: 31-bit magnitude in cm (pentax_gps_page0) */
+    if (end == s || *end || n < 2 || !isfinite(p[n - 1]) ||
+        fabs(p[0]) > 90 || fabs(p[1]) > 180 ||
+        fabs(p[2]) > INT32_MAX / 100.0) {
         error_setg(errp, "pentax: gps must be LAT:LON[:ALT] in degrees "
-                   "(-90..90, -180..180) and metres");
+                   "(-90..90, -180..180) and metres (|ALT| < 21474836)");
         return;
     }
     memcpy(pentax_gps_pos, p, sizeof(p));

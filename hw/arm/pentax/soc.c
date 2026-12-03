@@ -213,6 +213,18 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
  * The same SRC registers serve as inter-core locks (0x402460C4 slot 2 ID
  * 0x4000, 0x400D8270 ID 0x8000, 0x400D7E8C ID 1<<r8).
  * ponytail: +0x24 mask and MODE are stored, not interpreted.
+ * The cores run in turn (TCG round robin), so a receiver runs only once
+ * the sender's time slice is over, where on the SoC it runs alongside.
+ * B does not wait for the ack before its next send on mailbox 0
+ * (CoreCommunicationService FUN_4032a534 claims SRC, writes the 9 words,
+ * sets SEND), so a second send within one slice overwrote the first
+ * unread: B's 0x2800 report followed the GPS button's 0x2A00 switch
+ * report by 14 us and A never saw the press. So a claim of a mailbox
+ * whose message a line has not taken yet ends the claimer's slice, and the
+ * receiver runs before the claimer writes the new message. Yielding at
+ * every send instead let B answer A's instruction 6 (mailbox 5/6) before
+ * A had marked it busy: A then waited 3 s ("WaitBusyAnyCommand ...
+ * TimeUp!!!", "InstId 6 is busy") and missed a key.
  */
 #define PENTAX_IPCU_MB    16
 #define PENTAX_IPCU_LINES 16
@@ -265,6 +277,12 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
     }
     switch (off) {
     case 0x00: /* SRC: claim if free, 0 releases (no owner check) */
+        for (l = 0; val && current_cpu && l < PENTAX_IPCU_LINES; l++) {
+            if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
+                cpu_exit(current_cpu);  /* let line l take the last one */
+                break;
+            }
+        }
         if (val == 0 || MBR(mb, 0) == 0) {
             MBR(mb, 0) = val;
         }
@@ -279,6 +297,11 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
         if (val & 1) {
             for (l = 0; l < PENTAX_IPCU_LINES; l++) {
                 if (MBR(mb, 0x10) & (1u << l)) {
+                    if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
+                        qemu_log_mask(LOG_GUEST_ERROR, "pentax-ipcu: mailbox "
+                                      "%d sent again before line %d took "
+                                      "it\n", mb, l);
+                    }
                     pentax_ipcu_pend[l] |= 1u << (2 * mb);
                 }
             }
