@@ -106,6 +106,7 @@
 #define DRV_TAU_BRAKE 0.0005    /* s, braking (both outputs equal) */
 #define DRV_PLAY 1.0            /* units of motor play between the clutches */
 #define DRV_CURTAIN_LAG_US 20   /* the first curtain's extra start lag */
+#define DRV_X_US 4000           /* first curtain release to X contact closed */
 
 /* a cam edge: at this position switch sw toggles */
 typedef struct {
@@ -320,22 +321,22 @@ void pentax_drive_sync(hwaddr pa)
 
 /* B writes the curtain magnets 0xD0002004: a cleared bit releases one */
 uint32_t pentax_shutter_us;             /* the last still's, 0 = none yet */
+static int64_t drv_open;                /* first curtain released, 0 none */
 
 void pentax_drive_magnets(uint32_t old, uint32_t val)
 {
-    static int64_t open;
     static unsigned mode_n;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t rel = old & ~val;
 
     if (rel & 1) {
-        open = now;
+        drv_open = now;
         mode_n = pentax_cis_mode_n;
     }
-    if (rel & 2 && open) {
+    if (rel & 2 && drv_open) {
         pentax_shutter_us = mode_n != pentax_cis_mode_n ? 0 :
-            MAX((now - open) / 1000 - DRV_CURTAIN_LAG_US, 1);
-        open = 0;
+            MAX((now - drv_open) / 1000 - DRV_CURTAIN_LAG_US, 1);
+        drv_open = 0;
         qemu_log("pentax: %.3f s shutter open %u us\n", now / 1e9,
                  pentax_shutter_us);
     }
@@ -344,6 +345,26 @@ void pentax_drive_magnets(uint32_t old, uint32_t val)
 /* B reads GPIO word pa: the cam switches on it */
 uint32_t pentax_drive_gpio(hwaddr pa, uint32_t word)
 {
+    /*
+     * FACT (K-1 II 2.51 image B, drive object +0x470, read by FUN_40671328
+     * as active low): 0xD0002004 bit 5. The exposure loop FUN_4057d630
+     * runs until it reads low or timer ch0 underflows; on the underflow it
+     * closes the second curtain (FUN_4057ca2c). Bulb (+0x4fe) loads a
+     * 20 ms ch0 count (FUN_4057da34), and only after that loop does the
+     * bulb loop FUN_4057ced0 hold the shutter while the release key is
+     * down and store the time (+0x134). With the bit never low the
+     * curtain closed at 20 ms, +0x134 stayed 0 and CaptureBayer asserted
+     * dwExposureTimeMs.
+     * INF: the X contact, closed once the first curtain has run.
+     * ponytail: DRV_X_US is a guess under the K-1 II's 1/200 s X-sync; the
+     * contact opens again with the second curtain's release.
+     */
+    if (pa == 0xD0002004) {
+        bool x = drv_open && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                 drv_open >= DRV_X_US * SCALE_US;
+
+        word = x ? word & ~0x20u : word | 0x20;
+    }
     if (!drv_init()) {
         return word;
     }
