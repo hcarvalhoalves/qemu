@@ -251,11 +251,12 @@ static G_NORETURN void pentax_nand_noboot(const char *why)
 /*
  * The factory envelope (prime-iv/firmware/envelope.py; FACT, every block
  * of KP 1.11, 1.30, 1.31 and K-1 II 2.51): E2 the blocks decode to 0x8000
- * bytes, then 0x6000 each, the last to at most that; E3 an LZ block is
+ * bytes, then 0x6000 each, the last to at most that and not 0, the first
+ * and last being LZ blocks (stored ones sit between); E3 an LZ block is
  * shorter than 0x6000; E4 its 00 00 terminator is under a copy-map bit 1
  * and the map bits after it are 0; E5 no length-extension byte is 0; E7
  * the image is the body's length; E8 the stream is followed by zeros up
- * to logical block 0x3C (0x3F in the file; the board holds less). INF:
+ * to logical block 0x3F (file 0x7E0200, the sub-MCU image). INF:
  * the real pre-loader accepts at least this; what else is unknown, so
  * the board refuses it (nand-strict=off boots any stream that decodes).
  */
@@ -319,6 +320,7 @@ void pentax_nand_boot(void)
     g_autofree char *why = NULL, *sum = NULL;
     GByteArray *out = g_byte_array_new();
     uint32_t i, p = 0, n = 0, nlz = 0, nraw = 0, last = 0;
+    bool lastraw = false;
     uint16_t m[128];
     bool used[0xC0] = {};
 
@@ -372,6 +374,16 @@ void pentax_nand_boot(void)
             break;
         }
         if (pentax_nand_strict) {
+            if (raw && !k) {
+                pentax_nand_envelope("E2", "block 0 is stored; the first "
+                                     "and last are LZ blocks");
+            }
+            if (out->len > pentax_body->image_len) {
+                pentax_nand_envelope("E7", "image already 0x%x bytes, the "
+                                     "body's is 0x%x", out->len,
+                                     pentax_body->image_len);
+            }
+            lastraw = raw;
             if (!raw) {
                 pentax_nand_tokens(st + p, n, p - 2);
             }
@@ -402,14 +414,19 @@ void pentax_nand_boot(void)
         g_byte_array_free(out, true);
         pentax_nand_noboot(why);
     }
+    if (pentax_nand_strict && (!last || lastraw)) {
+        pentax_nand_envelope("E2", "the last block (%u) %s", nlz + nraw - 1,
+                             lastraw ? "is stored; the first and last are "
+                             "LZ blocks" : "decodes to 0 bytes");
+    }
     if (pentax_nand_strict && out->len != pentax_body->image_len) {
         pentax_nand_envelope("E7", "image 0x%x bytes, the body's is 0x%x",
                              out->len, pentax_body->image_len);
     }
-    for (i = p; pentax_nand_strict && i < 0x3C * PENTAX_NAND_BLK; i++) {
+    for (i = p; pentax_nand_strict && i < 0x3F * PENTAX_NAND_BLK; i++) {
         if (st[i]) {
             pentax_nand_envelope("E8", "byte 0x%02x at +0x%x, between the "
-                                 "stream end +0x%x and logical block 0x3C "
+                                 "stream end +0x%x and logical block 0x3F "
                                  "(all zero)", st[i], i, p);
         }
     }
