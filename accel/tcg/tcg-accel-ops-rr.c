@@ -145,30 +145,30 @@ static void rr_force_rcu(Notifier *notify, void *data)
 }
 
 /*
- * Calculate the number of CPUs that we will process in a single iteration of
- * the main CPU thread loop so that we can fairly distribute the instruction
- * count across CPUs.
+ * Calculate the number of CPUs that will use the instruction budget of this
+ * iteration of the main CPU thread loop, so that we can fairly distribute
+ * the instruction count across them.
  *
- * The CPU count is cached based on the CPU list generation ID to avoid
- * iterating the list every time.
+ * A CPU that is idle (halted with no work) at the start of the round only
+ * checks for work and returns, so it is not counted: when one vCPU waits
+ * in WFI the other runs to the next timer deadline in one slice, instead of
+ * halving the time left on every round.  A CPU woken by another one during
+ * the round still gets its turn, because waking it kicks the running vCPU.
  */
 static int rr_cpu_count(void)
 {
-    static unsigned int last_gen_id = ~0;
-    static int cpu_count;
     CPUState *cpu;
+    int cpu_count = 0;
 
     QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
 
-    if (cpu_list_generation_id_get() != last_gen_id) {
-        cpu_count = 0;
-        CPU_FOREACH(cpu) {
+    CPU_FOREACH(cpu) {
+        if (!cpu_thread_is_idle(cpu)) {
             ++cpu_count;
         }
-        last_gen_id = cpu_list_generation_id_get();
     }
 
-    return cpu_count;
+    return MAX(cpu_count, 1);
 }
 
 /*
