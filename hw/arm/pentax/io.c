@@ -1030,6 +1030,7 @@ static bool pentax_dial(int n, int q, int dig)
 }
 
 static FILE *pentax_keys_log;     /* keys-log, below */
+static bool pentax_ks_running(void);
 
 static void pentax_key_apply(int q, bool down)
 {
@@ -1123,6 +1124,15 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
     int q = qemu_input_key_value_to_qcode(evt->u.key.data->key);
     bool down = evt->u.key.data->down;
 
+    /*
+     * While a keys= script runs, window keys (src set; the script's have
+     * none) would land at a host-timed virtual time: drop them.
+     */
+    if (src && pentax_ks_running()) {
+        warn_report_once("pentax: keys: window keys ignored until the "
+                         "keys= script ends");
+        return;
+    }
     if (pentax_keys_log) {
         fprintf(pentax_keys_log, "%.6f %s %s\n",
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e6,
@@ -1250,6 +1260,7 @@ void pentax_io_init(void)
  * MS is virtual milliseconds from power-on, or after a wait from the moment
  * its line came (a leading '+' reads well there). A wait starts once every
  * line before it has fired; on its timeout the run ends with status 3.
+ * Window keys are dropped until the last line has fired.
  * keys-log writes every key the board gets (window, QMP, this script) in
  * the same format, plus "# MS wait TEXT" comments, so a live run's log
  * replays it. stop-on=TEXT[;TEXT...] ends the run on a console line
@@ -1272,6 +1283,11 @@ static QEMUTimer *pentax_ks_t;
 static int64_t pentax_ks_base;          /* the segment's start */
 static PentaxKeyEv *pentax_ks_wait;     /* waiting on its text */
 static char **pentax_stop_texts;           /* stop-on, split */
+
+static bool pentax_ks_running(void)
+{
+    return pentax_ks && pentax_ks_next < pentax_ks->len;
+}
 
 static gint pentax_ks_cmp(gconstpointer a, gconstpointer b)
 {
