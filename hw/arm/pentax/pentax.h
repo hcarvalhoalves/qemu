@@ -124,6 +124,7 @@ typedef struct {
 
 typedef struct PentaxBody {
     uint32_t entry;                     /* image B reset vector */
+    uint32_t image_len;                 /* decoded firmware image (nand.c) */
     uint8_t keys_idle[4];               /* DPU key rows at reset */
     const PentaxKey *keys;              /* on top of the common keys */
     unsigned nkeys;
@@ -192,6 +193,7 @@ extern int pentax_ev_q12;
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;
 extern uint32_t pentax_sraw_black;
 extern char *pentax_sraw_path, *pentax_nand_path;
+extern bool pentax_nand_strict;        /* nand-strict: the factory envelope */
 /* io.c */
 extern char *pentax_keys_path, *pentax_keys_log_path, *pentax_stop_on;
 /* scene-faces: x, y, w, h in 0..1 of the raw's picture area */

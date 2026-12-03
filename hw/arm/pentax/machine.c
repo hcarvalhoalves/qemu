@@ -26,6 +26,7 @@
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
+ *        [,nand-strict=on|off]
  *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        [,lens=f50|a|da][,lens-focal=MM]
  *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off][,h264-fill=PCT]
@@ -628,6 +629,16 @@ static void pentax_set_nand(Object *obj, const char *v, Error **errp)
     pentax_nand_path = *v ? g_strdup(v) : NULL;
 }
 
+static bool pentax_get_nand_strict(Object *obj, Error **errp)
+{
+    return pentax_nand_strict;
+}
+
+static void pentax_set_nand_strict(Object *obj, bool on, Error **errp)
+{
+    pentax_nand_strict = on;
+}
+
 static char *pentax_get_keys(Object *obj, Error **errp)
 {
     return g_strdup(pentax_keys_path ? pentax_keys_path : "");
@@ -810,6 +821,11 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "nand-image",
         "raw NAND pages (2048 + 64 bytes, from block 0) the chip answers"
         " with; programs and erases are written back to it (default: no chip)");
+    object_class_property_add_bool(oc, "nand-strict", pentax_get_nand_strict,
+                                   pentax_set_nand_strict);
+    object_class_property_set_description(oc, "nand-strict",
+        "on (default) = boot only a stream inside the factory envelope "
+        "(prime-iv/firmware/envelope.py); off = any stream that decodes");
     object_class_property_add_str(oc, "keys", pentax_get_keys,
                                   pentax_set_keys);
     object_class_property_set_description(oc, "keys",

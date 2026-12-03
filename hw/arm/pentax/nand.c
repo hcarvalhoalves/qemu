@@ -79,6 +79,7 @@
 static uint8_t *pentax_w32;           /* 0x32000000 window */
 static uint32_t pentax_nand_st0, pentax_nand_cdma, pentax_nand_desc;
 char *pentax_nand_path;
+bool pentax_nand_strict = true;
 
 #define PENTAX_W32(a) ldl_le_p(pentax_w32 + ((a) - 0x32000000))
 #define PENTAX_NAND_BLOCKS 1024
@@ -220,7 +221,8 @@ void pentax_nand_load(const char *path)
  * must end before logical block 0x3C: page 1 names logical 0x3C..0x3F
  * (the sram-code area; every factory stream ends far below it). A missing
  * or bad map, or a stream the decoder rejects, does not boot: an error and
- * exit 1, no fallback.
+ * exit 1, no fallback. So does, with nand-strict=on (the default), a stream
+ * outside the factory envelope (pentax_nand_envelope, below).
  * ponytail: page 0 is not checked (an update never writes it; the factory
  * values are unknown); page 1 is only checked against page 2; a stored
  * block (0xE000) is 0x6000 bytes, as in every PRIME IV stream; no ECC.
@@ -246,13 +248,77 @@ static G_NORETURN void pentax_nand_noboot(const char *why)
     exit(1);
 }
 
+/*
+ * The factory envelope (prime-iv/firmware/envelope.py; FACT, every block
+ * of KP 1.11, 1.30, 1.31 and K-1 II 2.51): E2 the blocks decode to 0x8000
+ * bytes, then 0x6000 each, the last to at most that; E3 an LZ block is
+ * shorter than 0x6000; E4 its 00 00 terminator is under a copy-map bit 1
+ * and the map bits after it are 0; E5 no length-extension byte is 0; E7
+ * the image is the body's length; E8 the stream is followed by zeros up
+ * to logical block 0x3C (0x3F in the file; the board holds less). INF:
+ * the real pre-loader accepts at least this; what else is unknown, so
+ * the board refuses it (nand-strict=off boots any stream that decodes).
+ */
+static G_NORETURN G_GNUC_PRINTF(2, 3)
+void pentax_nand_envelope(const char *rule, const char *fmt, ...)
+{
+    g_autofree char *why = NULL;
+    va_list ap;
+
+    va_start(ap, fmt);
+    why = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    error_report("pentax: NAND boot: stream outside the factory envelope: "
+                 "%s: %s; nothing booted (nand-strict=off skips the check)",
+                 rule, why);
+    exit(1);
+}
+
+/* E4 / E5 on a well-formed LZ block (pentax_lz_block) at offset AT. */
+static void pentax_nand_tokens(const uint8_t *blk, uint32_t n, uint32_t at)
+{
+    uint32_t p = 0, map = 0, mask = 0;
+
+    while (p + 2 < n) {
+        if (!mask) {
+            map = lduw_be_p(blk + p);
+            p += 2;
+            mask = 0x8000;
+            continue;
+        }
+        if (map & mask) {
+            bool ext = (blk[p] & 7) == 7;
+
+            p += 2;
+            while (ext && p < n) {
+                if (!blk[p]) {
+                    pentax_nand_envelope("E5", "extension byte 0 at +0x%x",
+                                         at + 2 + p);
+                }
+                ext = blk[p++] == 0xFF;
+            }
+        } else {
+            p++;
+        }
+        mask >>= 1;
+    }
+    if (!(map & mask)) {
+        pentax_nand_envelope("E4", "block at +0x%x: its terminator's map bit "
+                             "is 0", at);
+    }
+    if (map & (mask - 1)) {
+        pentax_nand_envelope("E4", "block at +0x%x: map bits set after its "
+                             "terminator", at);
+    }
+}
+
 void pentax_nand_boot(void)
 {
     g_autofree uint8_t *b0 = g_malloc(PENTAX_NAND_BLK);
     g_autofree uint8_t *st = g_malloc(128 * PENTAX_NAND_BLK);
     g_autofree char *why = NULL, *sum = NULL;
     GByteArray *out = g_byte_array_new();
-    uint32_t i, p = 0, n = 0, nlz = 0, nraw = 0;
+    uint32_t i, p = 0, n = 0, nlz = 0, nraw = 0, last = 0;
     uint16_t m[128];
     bool used[0xC0] = {};
 
@@ -280,6 +346,7 @@ void pentax_nand_boot(void)
         }
     }
     while (p + 2 <= 128 * PENTAX_NAND_BLK) {
+        uint32_t k = nlz + nraw, at = out->len;
         bool raw;
 
         n = lduw_be_p(st + p);
@@ -292,6 +359,10 @@ void pentax_nand_boot(void)
         if (p + n > 128 * PENTAX_NAND_BLK || out->len > PENTAX_IMAGE_MAX) {
             break;
         }
+        if (pentax_nand_strict && !raw && n >= 0x6000) {
+            pentax_nand_envelope("E3", "block at +0x%x is 0x%x long (an LZ "
+                                 "block is < 0x6000)", p - 2, n);
+        }
         if (raw) {
             g_byte_array_append(out, st + p, n);
             nraw++;
@@ -299,6 +370,22 @@ void pentax_nand_boot(void)
             nlz++;
         } else {
             break;
+        }
+        if (pentax_nand_strict) {
+            if (!raw) {
+                pentax_nand_tokens(st + p, n, p - 2);
+            }
+            if (k && last != (k == 1 ? 0x8000 : 0x6000)) {
+                pentax_nand_envelope("E2", "block %u decodes to 0x%x bytes, "
+                                     "not 0x%x", k - 1, last,
+                                     k == 1 ? 0x8000 : 0x6000);
+            }
+            last = out->len - at;
+            if (last > (k ? 0x6000 : 0x8000)) {
+                pentax_nand_envelope("E2", "block %u decodes to 0x%x bytes, "
+                                     "over 0x%x", k, last,
+                                     k ? 0x6000 : 0x8000);
+            }
         }
         p += n;
     }
@@ -314,6 +401,17 @@ void pentax_nand_boot(void)
                               "page 1 names)", p);
         g_byte_array_free(out, true);
         pentax_nand_noboot(why);
+    }
+    if (pentax_nand_strict && out->len != pentax_body->image_len) {
+        pentax_nand_envelope("E7", "image 0x%x bytes, the body's is 0x%x",
+                             out->len, pentax_body->image_len);
+    }
+    for (i = p; pentax_nand_strict && i < 0x3C * PENTAX_NAND_BLK; i++) {
+        if (st[i]) {
+            pentax_nand_envelope("E8", "byte 0x%02x at +0x%x, between the "
+                                 "stream end +0x%x and logical block 0x3C "
+                                 "(all zero)", st[i], i, p);
+        }
     }
     sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, out->data, out->len);
     info_report("pentax: NAND boot: map in block 0 (logical 0 at physical %u), "

@@ -154,6 +154,7 @@ static const PentaxBody kp_body = {
      */
     .tmr_irqs = 1u << 0 | 1u << 3 | 1u << 4,
     .drive = 2,
+    .image_len = 0x12FFFE8,             /* 1.11, 1.30 and 1.31 (FACT) */
     /*
      * The port init (lr 0x40313acc) writes the SRIC CS 0 and the SRIC
      * driver raises it (lr 0x4036596c) only after the MCU start-up
