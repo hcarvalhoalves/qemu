@@ -271,18 +271,17 @@ static void pentax_mcu_send(uint8_t cmd, const uint8_t *d, unsigned len)
  *       dsp off factor 0, no SD valid, no interval (likely: cold start).
  *  0x4E Version (11), 0x40 State (3), 0x47 aperture (4), 0x51 (39): zeros.
  *  0x5E built-in GPS information (39; B CpuInfoService slot +0x64, notify
- *       0xA0006 -> BuiltInGpsInformationService FUN_403aa6ec): ignored
- *       unless byte 0 == 0; bytes 3-6 latitude, 7-10 longitude (bit 31 =
- *       sign, ids 0/3; 31-bit magnitude, ids 1/4; ImageHistoryWriter reads
- *       ids 1/0 and 4/3), byte 2 status (ids 7 = bits 7-6, 8 = bits 5-0;
- *       field table 0x40A52648). Units and status codes not decoded.
+ *       0xA0006 -> BuiltInGpsInformationService FUN_403aa6ec and
+ *       GpsInformationService FUN_4063c56c): byte 0 = page 0..3; page 0
+ *       is decoded at pentax_gps_page0, which pushes it (K-1 II).
  *  0x5F GPS log record (26; slot +0x6C, notify 0xA0007 ->
  *       BuiltInGpsManagementService FUN_40247918): u16 index (0xFFFF = end
  *       of log) + 24-byte record into an 8000-entry log.
  *  0x7E GpsControl return (5): B CpuInstructionService FUN_402dc10c sends
  *       instruction 0x7E (4 bytes: 0 = power 0/1/2, 2/7 = read 4 bytes,
  *       4, 5 = read 2) and waits 2 s for this reply.
- *  All zero today (no fix, empty log).
+ *  All zero when asked (0x5E is pushed unasked by the GPS model; the log
+ *  is empty).
  * Which commands are answered and with how many bytes is per body
  * (PentaxBody.mcu; the K-1 II lengths are the ones above).
  */
@@ -300,6 +299,114 @@ static void pentax_mcu_info(uint8_t cmd)
                             tab[i].len);
         }
     }
+}
+
+/*
+ * Built-in GPS (K-1 II, PentaxBody.gps). FACT (image B 2.51 decompile):
+ *  - The GPS button (sw_gps 0x31, FUN_406b3b34) and the GPS menu set the
+ *    capture-data GPS users 0x2f1 (FUN_4064e954, bit 0 = the button) and
+ *    send GpsControl 0x7E sub-command 0 with the power (0 off, 1 or 2 on;
+ *    FUN_4063e7a8 -> FUN_405fa1dc -> FUN_402dc10c).
+ *  - B learns the module's state only from 0x5E: GpsInformationService
+ *    (FUN_4063c56c, notify 0xA0006) copies page byte 0 = 0..3 into its
+ *    0xA1-byte record (FUN_4063be8c; field table 0x40A509FC, getter
+ *    FUN_4063cb10). Page 0, multi-byte fields big-endian:
+ *      1  bit 0 = GPS on (id 0x7F; the button toggles !this, FUN_4063eb00)
+ *      2  bits 7-6 status (id 0x61: 2 = 2D, 3 = 3D fix; Exif GPSStatus A,
+ *         else V), bits 5-0 satellites (id 0x62)
+ *      3  latitude  (ids 0/1: bit 31 = S, else deg * 1e6 + min * 1e4)
+ *      7  longitude (ids 3/4: bit 31 = W, same units)
+ *      11 track (id 9, u16, deg * 100)
+ *      13 altitude (ids 6/7: bit 31 = below sea level, m * 100)
+ *      17 UTC time (id 0xB, hh * 1e7 + mm * 1e5 + ss * 1e3)
+ *      21 date (id 0xC, dd * 1e6 + mm * 1e4 + yyyy)
+ *      26 speed (id 0xA, u32, km/h * 100)
+ *    (units: the Exif writer FUN_40484990, FUN_40484dc4 ...).
+ *  - A fix is taken only after the time advanced by 1 s on 3 page-0
+ *    updates in a row (FUN_4063c298), so the module sends page 0 at 1 Hz.
+ * INF: the module pushes 0x5E unasked while on (B never requests it).
+ * ponytail: page 0 only (pages 1-3, the 0x5F log and the compass stay
+ * zero); the time is 2018-01-01 (the RTC's reset date) plus virtual
+ * seconds, so a run with keys= replays exactly.
+ */
+double pentax_gps_pos[3];               /* gps=LAT:LON[:ALT] */
+bool pentax_gps_fix;
+static struct {
+    bool on;
+    QEMUTimer *t;
+} pentax_gps;
+
+static void pentax_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = v >> 24;
+    p[1] = v >> 16;
+    p[2] = v >> 8;
+    p[3] = v;
+}
+
+static uint32_t pentax_gps_dm(double v)
+{
+    double a = fabs(v);
+    uint32_t d = a, m = lrint((a - d) * 60e4);
+
+    if (m >= 600000) {                  /* rounded up to the next degree */
+        d++;
+        m -= 600000;
+    }
+    return (v < 0) << 31 | (d * 1000000 + m);
+}
+
+static void pentax_gps_page0(void)
+{
+    uint8_t p[39] = { 0 };
+    int64_t s = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+    unsigned t = s % 86400;
+
+    p[1] = pentax_gps.on;
+    if (pentax_gps.on && pentax_gps_fix) {
+        p[2] = 3 << 6 | 8;              /* 3D fix, 8 satellites */
+        pentax_put32(p + 3, pentax_gps_dm(pentax_gps_pos[0]));
+        pentax_put32(p + 7, pentax_gps_dm(pentax_gps_pos[1]));
+        pentax_put32(p + 13, (pentax_gps_pos[2] < 0) << 31 |
+                     (uint32_t)lrint(fabs(pentax_gps_pos[2]) * 100));
+    } else if (pentax_gps.on) {
+        p[2] = 1 << 6;                  /* searching */
+    }
+    pentax_put32(p + 17, t / 3600 * 10000000 + t / 60 % 60 * 100000 +
+                 t % 60 * 1000);
+    /* ponytail: runs last less than a month */
+    pentax_put32(p + 21, (1 + s / 86400) * 1000000 + 1 * 10000 + 2018);
+    pentax_mcu_send(0x5E, p, sizeof(p));
+    if (!(PENTAX_GPIO(0xD000202C) & 0x20)) {
+        pentax_mcu_sshs(true);          /* poll me (Mshs low: not busy) */
+    }
+}
+
+static void pentax_gps_tick(void *opaque)
+{
+    pentax_gps_page0();
+    if (pentax_gps.on) {
+        timer_mod(pentax_gps.t, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
+    }
+}
+
+/* GpsControl: rx[2] sub-command, rx[3..5] its arguments */
+static void pentax_gps_control(const uint8_t *rx)
+{
+    if (!pentax_body->gps || rx[2] != 0) {
+        return;
+    }
+    qemu_log("pentax-gps: %.3f s power %u\n",
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, rx[3]);
+    if (!pentax_gps.on && !rx[3]) {
+        return;                         /* off and staying off: silent */
+    }
+    pentax_gps.on = rx[3] != 0;
+    if (!pentax_gps.t) {
+        pentax_gps.t = timer_new_ms(QEMU_CLOCK_VIRTUAL, pentax_gps_tick, NULL);
+    }
+    timer_del(pentax_gps.t);
+    pentax_gps_tick(NULL);
 }
 
 /* A boot loader byte: the reply is clocked out as B's byte comes in */
@@ -633,6 +740,9 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
                 pentax_mcu.qn--;
             }
             pentax_mcu_info(pentax_mcu.rx[0]);
+            if (pentax_mcu.rx[0] == 0x7E) {
+                pentax_gps_control(pentax_mcu.rx);
+            }
             if (pentax_mcu.rx[0] == 0x7F && pentax_mcu.rx[2]) {
                 /* FirmwareUpdateRequest: into the boot loader */
                 qemu_log("pentax-mcu: %.3f s firmware update request %u\n",

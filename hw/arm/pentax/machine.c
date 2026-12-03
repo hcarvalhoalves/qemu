@@ -28,6 +28,7 @@
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off][,h264-fill=PCT]
+ *        [,gps=LAT:LON[:ALT]]
  *        [-drive if=sd,format=raw,file=sd.img]
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
  *   firmware the user update flashed there is decoded to 0x40000000 and
@@ -643,6 +644,35 @@ static void pentax_set_door(Object *obj, bool open, Error **errp)
                             : pentax_mcu_sw[0] | 0x80;
 }
 
+static char *pentax_get_gps(Object *obj, Error **errp)
+{
+    return g_strdup_printf("%.6f:%.6f:%g", pentax_gps_pos[0],
+                           pentax_gps_pos[1], pentax_gps_pos[2]);
+}
+
+/* LAT:LON[:ALT], degrees (S and W negative) and metres */
+static void pentax_set_gps(Object *obj, const char *v, Error **errp)
+{
+    double p[3] = { 0, 0, 0 };
+    char *end = (char *)v;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        p[i] = g_ascii_strtod(end, &end);
+        if (*end != ':') {
+            break;
+        }
+        end++;
+    }
+    if (*end || i < 1 || fabs(p[0]) > 90 || fabs(p[1]) > 180) {
+        error_setg(errp, "pentax: gps must be LAT:LON[:ALT] in degrees "
+                   "(-90..90, -180..180) and metres");
+        return;
+    }
+    memcpy(pentax_gps_pos, p, sizeof(p));
+    pentax_gps_fix = true;
+}
+
 static char *pentax_get_stop_on(Object *obj, Error **errp)
 {
     return g_strdup(pentax_stop_on ? pentax_stop_on : "");
@@ -711,6 +741,11 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "on = the card door is open at power-on (sub-MCU CpuSwitch byte 0 "
         "bit 7; KP also GPIO P9.1); default off. Key D opens or closes it "
         "while the camera runs");
+    object_class_property_add_str(oc, "gps", pentax_get_gps, pentax_set_gps);
+    object_class_property_set_description(oc, "gps",
+        "K-1 II only: the built-in GPS has a 3D fix at LAT:LON[:ALT] "
+        "(degrees, S and W negative; metres) once it is switched on (GPS "
+        "button H or the menu); default: no fix");
     object_class_property_add_uint8_ptr(oc, "board-id", &pentax_board_id,
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "board-id",

@@ -149,6 +149,7 @@ typedef struct PentaxBody {
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
     bool sd2;               /* second card slot behind SdBusSwitch */
     bool x_contact;         /* X contact on 0xD0002004 bit 5 (drive.c) */
+    bool gps;               /* built-in GPS behind the sub-MCU (io.c) */
     uint8_t board_id;       /* KP board-ID straps (io.c); 0 = not driven */
     uint8_t drive;          /* release drive (drive.c): 1 K-1 II, 2 KP */
     PentaxCis cis;
@@ -207,6 +208,8 @@ void pentax_soc_init(void);
 void pentax_console_byte(uint8_t b);   /* keys= wait, stop-on */
 extern uint8_t pentax_mcu_sw[5];
 extern uint8_t pentax_board_id;
+extern double pentax_gps_pos[3];       /* gps=LAT:LON[:ALT] (io.c) */
+extern bool pentax_gps_fix;
 uint32_t pentax_io_rd(PentaxWin *w, hwaddr pa, unsigned size, uint32_t val);
 void pentax_io_wr(hwaddr pa, uint64_t val, uint32_t p0b, uint32_t cs0);
 void pentax_io_init(void);
