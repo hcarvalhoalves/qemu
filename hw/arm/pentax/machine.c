@@ -27,6 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
+ *        [,lens=f50|a|da][,lens-focal=MM]
  *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off][,h264-fill=PCT]
  *        [,gps=LAT:LON[:ALT]]
  *        [-drive if=sd,format=raw,file=sd.img]
@@ -532,6 +533,18 @@ static void pentax_set_ev(Object *obj, const char *v, Error **errp)
     pentax_ev_q12 = lrint(4096 * exp2(ev));
 }
 
+static char *pentax_get_lens(Object *obj, Error **errp)
+{
+    return g_strdup(pentax_lens_name());
+}
+
+static void pentax_set_lens(Object *obj, const char *v, Error **errp)
+{
+    if (!pentax_lens_select(v)) {
+        error_setg(errp, "pentax: unknown lens '%s'", v);
+    }
+}
+
 static char *pentax_get_rawexp(Object *obj, Error **errp)
 {
     return g_strdup_printf("%g:%g:%g", pentax_sraw_t, pentax_sraw_iso,
@@ -760,6 +773,18 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "motor pulses from the infinity end (0-1200, default 400); "
         "settable at run time (qom-set, or keys N / B: 50 pulses nearer / "
         "farther, 10 with Shift)");
+    object_class_property_add_str(oc, "lens", pentax_get_lens,
+                                  pentax_set_lens);
+    object_class_property_set_description(oc, "lens",
+        "the lens on the mount: f50 (default, the firmware's own test "
+        "vector, an F 50mm F1.4), a (an A lens: no ROM, MF, F1.4-F22) or "
+        "da (a DA-style zoom ROM, focal length from lens-focal)");
+    object_class_property_add_uint32_ptr(oc, "lens-focal", &pentax_lens_focal,
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "lens-focal",
+        "lens=da: the zoom's focal length in mm (default 35); settable at "
+        "run time (qom-set /machine lens-focal 55), read at the "
+        "firmware's next lens detection");
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",

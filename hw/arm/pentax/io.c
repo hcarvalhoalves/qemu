@@ -706,6 +706,82 @@ static void pentax_ap_start(void)
 }
 
 /*
+ * The lens on the mount (lens= option). FACT, static (K-1 II image A,
+ * LensService FUN_4009D0EC, FUN_4009C628, FUN_4009CBEC) and lens= runs:
+ * DPU reg 0x19 bit 3 clear (no ROM) makes kind 4 (C != 1), the A lens;
+ * with a ROM, ROM[0] & 0xF8 and ROM[15] & 7 must each have two bits set,
+ * ROM[0] & 7 = 0 is a plain ROM (kind 8; else 0x28, a KAF2 lens CPU, not
+ * modelled) and ROM[7] bit 5 adds bytes 0x13-0x1F (kind 0x18: the lens ID
+ * is ROM[0x13], series 4 in the MakerNote's LensType). ROM[8] is the focal
+ * length, (v >> 2) x 5 << 2 x (v & 3) in 1/8 mm (A FUN_400A34A8, B
+ * FUN_403F6AB8); B reads 0 for codes 0x01-0x3D with v & 3 = 1, so below
+ * 40 mm only v & 3 = 0 counts. For an F ROM (kind 8) ROM[8] is also the
+ * lens ID key (table at 0x400FF524: 0x51 the F 50mm F1.4). Without a ROM
+ * the focal length is the menu's input one (35 mm by default) and C gives
+ * the open and minimum aperture: 0x10 F1.4 / F22, 0x04 F2.4 / F45, 0x00
+ * F1.2 (MakerNote AEMaxAperture / AEMinAperture, command 7's value).
+ *  - f50: the firmware's own test vector FUN_4009DC90, an F 50mm F1.4.
+ *  - a: an A lens at A, C = 0x10 (F1.4, F22); MF only, focal length from
+ *    the menu. Command 7 value = Av8 - 8 (F8 0x28).
+ *  - da: a DA-style zoom: the f50 ROM with ROM[7] bit 5, 0xFF at 0x10-0x12
+ *    as the f50 stream gives, ID 0x50 (INF: chosen, no entry in A's
+ *    special-lens tables, exiftool "Unknown (4 80)"), ROM[8] from
+ *    lens-focal (settable at run time; B sees it at the next detection).
+ * ponytail: the da keeps the vector's aperture bytes (F1.4-F22 at every
+ * focal length); a real zoom's open aperture follows the zoom.
+ */
+static const PentaxLens pentax_lenses[] = {
+    { "f50", 0x10, 8, 2, 16, false, {
+        0x18, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x41,
+        0x51, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB } },
+    { "a", 0x10, 8, 0, 0, false },
+    { "da", 0x10, 8, 2, 32, true, {
+        0x18, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x61,
+        0x00, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB,
+        0xFF, 0xFF, 0xFF, 0x50 } },
+};
+static const PentaxLens *pentax_lens = &pentax_lenses[0];
+uint32_t pentax_lens_focal = 35;        /* lens-focal, mm (da) */
+#define PENTAX_LENS_C (pentax_lens->c)
+
+const char *pentax_lens_name(void)
+{
+    return pentax_lens->name;
+}
+
+bool pentax_lens_select(const char *name)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(pentax_lenses); i++) {
+        if (!strcmp(name, pentax_lenses[i].name)) {
+            pentax_lens = &pentax_lenses[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ROM byte i; ROM[8] of a zoom is its focal length code (see above) */
+static uint8_t pentax_lens_rom(unsigned i)
+{
+    unsigned e = pentax_lens_focal * 8;
+
+    if (i >= pentax_lens->rom_len) {
+        return 0xFF;
+    }
+    if (i != 8 || !pentax_lens->zoom) {
+        return pentax_lens->rom[i];
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned q = 5 << 2 * k, n = (e + q / 2) / q;
+
+        if (n < 64) {
+            return n << 2 | k;
+        }
+    }
+    return 0xFF;
+}
+
+/*
  * Sub-MCU command 7 is B's SendApertureControlInfo(value, mode)
  * (FUN_405fe714, K-1 II), the body's aperture lever drive: frame byte 2 is
  * the value, byte 3 the mode. A lens whose LensInfo item 0x13 is set
@@ -728,7 +804,8 @@ static void pentax_lens_aperture(const uint8_t *rx)
 {
     static uint16_t last = 0xFFFF;
     uint16_t v = rx[2] << 8 | rx[3];
-    pentax_lens_av8 = rx[2] == 0xFF ? 8 : 8 + 2 + rx[2];
+    pentax_lens_av8 = pentax_lens->av8 + (rx[2] == 0xFF ? 0 :
+                                          pentax_lens->corr + rx[2]);
     if (v != last) {
         last = v;
         qemu_log("pentax-lens: %.3f s aperture value %02x mode %u: F%.2f\n",
@@ -863,7 +940,8 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  *    50mm F1.4: ROM[0] & 7 = 0 and ROM[7] bit 5 clear, so kind 8, a
  *    screw-drive AF lens; the status screen then shows AF.S and the 33-point
  *    area instead of MF). C = 0x10: aperture ring at A, F22 minimum, 8
- *    stops (F1.4) by exiftool's decoding (INF).
+ *    stops (F1.4) by exiftool's decoding (INF). That is lens=f50, the
+ *    default; the other lenses are in pentax_lenses.
  *  - A's 1 ms AF tick: timer ch1, GIC 0x81 (pentax_tmr_*, soc.c), started
  *    after "M100 Communication OK"; without it the AF engine never runs.
  *  - The line-sensor readout and the body AF motor are in af.c.
@@ -871,12 +949,6 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  */
 static uint8_t pentax_m100_reg[256], pentax_m100_cmd;
 static unsigned pentax_m100_pos, pentax_lens_pos;
-static const uint8_t pentax_lens_rom[16] = {
-    0x18, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x41,
-    0x51, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB,
-};
-#define PENTAX_LENS_C 0x10
-
 bool pentax_m100_selected(void)
 {
     return pentax_d0 && !(PENTAX_GPIO(0xD0002044) & 2);
@@ -1033,8 +1105,7 @@ uint8_t pentax_lens_xfer(uint8_t out)
     if ((s & 0x84) != 0x80) {
         return 0;
     }
-    return pentax_lens_pos >= sizeof(pentax_lens_rom) ?
-           0xFF : pentax_lens_rom[pentax_lens_pos++];
+    return pentax_lens_rom(pentax_lens_pos++);
 }
 
 /*
@@ -1201,7 +1272,8 @@ uint8_t pentax_dpu_xfer(uint8_t out)
         return 0;
     }
     if (r == 0x19) {
-        return (pentax_dpu_regs[r] & 0xE0) | 0x08 | (PENTAX_LENS_C >> 4 & 7) |
+        return (pentax_dpu_regs[r] & 0xE0) | (pentax_lens->rom_len ? 8 : 0) |
+               (PENTAX_LENS_C >> 4 & 7) |
                (PENTAX_LENS_C & 1) << 4;
     }
     if (r == 1 && pentax_dpu_regs[0x11] & 1) {

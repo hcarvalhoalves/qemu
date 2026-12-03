@@ -222,6 +222,20 @@ bool pentax_m100_selected(void);
 uint8_t pentax_m100_xfer(uint8_t out);
 uint8_t pentax_lens_xfer(uint8_t out);
 
+/* the lens on the mount (io.c, lens= option) */
+typedef struct PentaxLens {
+    const char *name;
+    uint8_t c;          /* contact code C (see AF hardware in io.c) */
+    uint8_t av8;        /* open aperture, 8 x Av */
+    uint8_t corr;       /* command 7 value = Av8 - av8 - corr */
+    uint8_t rom_len;    /* 0: no ROM (DPU reg 0x19 bit 3 clear) */
+    bool zoom;          /* ROM[8] follows pentax_lens_focal */
+    uint8_t rom[32];
+} PentaxLens;
+bool pentax_lens_select(const char *name);
+const char *pentax_lens_name(void);
+extern uint32_t pentax_lens_focal;
+
 /* af.c: the M100 line-sensor readout, AF motor */
 bool pentax_af_sync(hwaddr pa, bool wr);
 void pentax_af_motor(void);
