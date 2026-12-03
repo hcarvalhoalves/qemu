@@ -80,11 +80,8 @@
  * A live-view still first closes the shutter (the second curtain; the
  * first opened at live-view entry) after the CIS has switched to its
  * still mode, then runs both curtains at the Tv (FACT, both bodies:
- * "shutter open 0 us", then the Tv). Only the KP's first live-view still
- * after live-view entry skips the second pair, so it gets 0, the raw's
- * own T (FACT, KP 1.31, M 1/1000: first LV still 0, the next 0 then 977
- * us; INF: a board state at live-view entry sends it another way, not an
- * electronic first curtain). ponytail: upgrade by finding why.
+ * "shutter open 0 us", then the Tv). The KP's first one after power-on
+ * used to skip the second pair: see drv_rcam_kp.
  * Measured against the Tv set in M: 1/30 31216 us, 1 s 999912 us (K-1
  * II), 1/6000 173 us (KP); 1/1000 995 us (K-1 II, +1.8%).
  * ponytail: a cam is a list of switch edges in drive units (DrvEdge), the
@@ -171,11 +168,19 @@ static const DrvEdge drv_cam_kp[] = {
 
 /*
  * KP reverse (charge) cam, P6.1 (switch 3) high and P6.2 (2) low at rest:
- * P6.1 falls and rises, then P6.2 toggles four times and ends low.
+ * P6.1 falls and rises, then P6.2 toggles four times and ends low. A
+ * charge run stops 0.1-0.25 units past the last edge, so the turn starts
+ * there: the cam at power-on is where a charge leaves it. FACT (KP 1.31,
+ * charge state 1 FUN_40353A68): at P6.1's fall B energizes both curtain
+ * magnets (FUN_40372314) only if the drive clock (FUN_40370C14) reads
+ * more than 10 ms. With the edges 0.8 units earlier the first charge
+ * after power-on (the cam at 0) reached P6.1 before that, so the first
+ * live-view still ran no curtains ("shutter open 0 us" only, the raw's
+ * own T); later ones start where a charge stops and got there in time.
  */
 static const DrvEdge drv_rcam_kp[] = {
-    { 0.5, 3 }, { 1.0, 3 },                         /* P6.1 low, high */
-    { 1.5, 2 }, { 2.5, 2 }, { 3.5, 2 }, { 4.5, 2 }, /* P6.2 x4, ends low */
+    { 1.3, 3 }, { 1.8, 3 },                         /* P6.1 low, high */
+    { 2.3, 2 }, { 3.3, 2 }, { 4.3, 2 }, { 5.3, 2 }, /* P6.2 x4, ends low */
 };
 
 static DrvMotor drv_kp[] = {
