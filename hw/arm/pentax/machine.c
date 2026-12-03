@@ -32,7 +32,7 @@
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
  *   firmware the user update flashed there is decoded to 0x40000000 and
  *   both cores start at the body's image B entry, in Secure SVC, MMU off;
- *   -bios and -kernel are refused. mmio-log records every write
+ *   -bios, -kernel and -device loader are refused. mmio-log records every write
  *   to the imaging pipeline windows (0x20000000-0x27FFFFFF,
  *   0xD0000000-0xD00FFFFF except GPIO 0xD0002xxx) as "cpu addr size value
  *   lr" (hex).
@@ -54,6 +54,8 @@
 #include "hw/sd/sd.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "system/system.h"
+#include "hw/core/generic-loader.h"
 #include "exec/icount.h"
 #include "qemu/timer.h"
 #include "target/arm/cpu-qom.h"
@@ -259,6 +261,26 @@ void pentax_sd_switch(int slot)
     }
 }
 
+/*
+ * -device devices are created after the board init, so -device loader, which
+ * writes guest memory or sets a CPU's PC beside the NAND boot, is refused
+ * once the machine is done. device_add refuses it already (no bus, and the
+ * board has no hotplug handler); guest-loader fails without an FDT.
+ */
+static void pentax_refuse_loader(Notifier *n, void *data)
+{
+    bool ambiguous = false;
+
+    if (object_resolve_path_type("", TYPE_GENERIC_LOADER, &ambiguous) ||
+        ambiguous) {
+        error_report("pentax: the board boots from its NAND (nand-image=), "
+                     "not -device loader");
+        exit(1);
+    }
+}
+
+static Notifier pentax_loader_check = { .notify = pentax_refuse_loader };
+
 void pentax_init(MachineState *machine, const PentaxBody *body)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -440,6 +462,7 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
         exit(1);
     }
     pentax_nand_boot();
+    qemu_add_machine_init_done_notifier(&pentax_loader_check);
 }
 
 static char *pentax_get_log(Object *obj, Error **errp)
