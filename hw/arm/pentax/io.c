@@ -1118,6 +1118,22 @@ static void pentax_kbd_event(DeviceState *dev, QemuConsole *src,
                 QKeyCode_str(q), down ? "down" : "up");
         fflush(pentax_keys_log);
     }
+    /*
+     * N / B move the subject (scene-focus) nearer / farther, 50 AF pulses
+     * (10 with Shift), at once and never through to the camera's keys.
+     */
+    if (q == Q_KEY_CODE_N || q == Q_KEY_CODE_B) {
+        if (down) {
+            int s = pentax_kq_down[Q_KEY_CODE_SHIFT] ||
+                    pentax_kq_down[Q_KEY_CODE_SHIFT_R] ? 10 : 50;
+            int f = (int)pentax_af_focus + (q == Q_KEY_CODE_N ? s : -s);
+
+            pentax_af_focus = MIN(MAX(f, 0), 1200);
+            info_report("pentax: scene-focus %u (%s)", pentax_af_focus,
+                        q == Q_KEY_CODE_N ? "nearer" : "farther");
+        }
+        return;
+    }
     if (pentax_kq_down[q] == down ||
         pentax_kq_wr - pentax_kq_rd == ARRAY_SIZE(pentax_kq)) {
         return;
