@@ -148,6 +148,7 @@ typedef struct PentaxBody {
     uint16_t thermistor;    /* ADC unit 0 ch 3 (0x2C01001C): 25 C */
     uint16_t lcd_focus;     /* segment LCD: in-focus bit + 1 (io.c), 0 none */
     bool sd2;               /* second card slot behind SdBusSwitch */
+    bool x_contact;         /* X contact on 0xD0002004 bit 5 (drive.c) */
     uint8_t board_id;       /* KP board-ID straps (io.c); 0 = not driven */
     uint8_t drive;          /* release drive (drive.c): 1 K-1 II, 2 KP */
     PentaxCis cis;

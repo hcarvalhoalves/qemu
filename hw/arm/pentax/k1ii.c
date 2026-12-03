@@ -99,6 +99,7 @@ static const PentaxBody k1ii_body = {
     .ppu = k1ii_ppu, .nppu = ARRAY_SIZE(k1ii_ppu),
     .sric = true,
     .sd2 = true,
+    .x_contact = true,
     .lcd_focus = 1 * 72 + 6 * 8 + 7 + 1,    /* frame 1 byte 6 bit 7 */
     /*
      * Timer ch4 (IRQ 0x84): ReleaseDriveService's 100 us drive tick

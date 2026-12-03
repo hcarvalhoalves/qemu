@@ -357,9 +357,11 @@ uint32_t pentax_drive_gpio(hwaddr pa, uint32_t word)
      * dwExposureTimeMs.
      * INF: the X contact, closed once the first curtain has run.
      * ponytail: DRV_X_US is a guess under the K-1 II's 1/200 s X-sync; the
-     * contact opens again with the second curtain's release.
+     * contact opens again with the second curtain's release. K-1 II only
+     * (PentaxBody.x_contact): on the KP, driving the bit stopped live-view
+     * entry after a viewfinder still in mode 2; its bulb needs none.
      */
-    if (pa == 0xD0002004) {
+    if (pa == 0xD0002004 && pentax_body->x_contact) {
         bool x = drv_open && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
                  drv_open >= DRV_X_US * SCALE_US;
 
