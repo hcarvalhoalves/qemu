@@ -32,10 +32,12 @@
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
  *   firmware the user update flashed there is decoded to 0x40000000 and
  *   both cores start at the body's image B entry, in Secure SVC, MMU off;
- *   -bios, -kernel and -device loader are refused. mmio-log records every write
- *   to the imaging pipeline windows (0x20000000-0x27FFFFFF,
- *   0xD0000000-0xD00FFFFF except GPIO 0xD0002xxx) as "cpu addr size value
- *   lr" (hex).
+ *   -bios, -kernel and -device loader are refused, and so is loading saved
+ *   guest state (-incoming, -loadvm, loadvm, snapshot-load). The gdbstub
+ *   and -plugin can still write guest memory: they are debug tools, not
+ *   boot paths. mmio-log records every write to the imaging pipeline
+ *   windows (0x20000000-0x27FFFFFF, 0xD0000000-0xD00FFFFF except GPIO
+ *   0xD0002xxx) as "cpu addr size value lr" (hex).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -56,6 +58,7 @@
 #include "system/reset.h"
 #include "system/system.h"
 #include "hw/core/generic-loader.h"
+#include "migration/register.h"
 #include "exec/icount.h"
 #include "qemu/timer.h"
 #include "target/arm/cpu-qom.h"
@@ -281,6 +284,24 @@ static void pentax_refuse_loader(Notifier *n, void *data)
 
 static Notifier pentax_loader_check = { .notify = pentax_refuse_loader };
 
+/*
+ * Saved guest state (-incoming, -loadvm, monitor loadvm, snapshot-load)
+ * would put RAM and CPU state the NAND never produced. Every load runs
+ * each handler's load_setup before it reads a section, whatever the
+ * stream holds, so this one refuses them all. Exit rather than fail:
+ * loadvm has already reverted the drives by then.
+ */
+static int pentax_refuse_loadvm(QEMUFile *f, void *opaque, Error **errp)
+{
+    error_report("pentax: the board boots from its NAND (nand-image=), "
+                 "not from saved guest state");
+    exit(1);
+}
+
+static const SaveVMHandlers pentax_loadvm_check = {
+    .load_setup = pentax_refuse_loadvm,
+};
+
 void pentax_init(MachineState *machine, const PentaxBody *body)
 {
     MemoryRegion *sysmem = get_system_memory();
@@ -463,6 +484,7 @@ void pentax_init(MachineState *machine, const PentaxBody *body)
     }
     pentax_nand_boot();
     qemu_add_machine_init_done_notifier(&pentax_loader_check);
+    register_savevm_live("pentax-nand-boot", 0, 1, &pentax_loadvm_check, NULL);
 }
 
 static char *pentax_get_log(Object *obj, Error **errp)
