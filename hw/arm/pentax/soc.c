@@ -327,7 +327,8 @@ static const MemoryRegionOps pentax_ipcu_ops = {
 /* ---- MFS UART 0x2C090000, 6 channels x 0x10 ----------------------------
  * Byte registers (B driver FUN_40200dd4 putc, FUN_4068a564 console init
  * on ch5 @115200, A driver FUN_400e7a54): SMR +0 (MD bits 7:5, 2 = CSIO:
- * likely), SCR +1 (bit4 RIE, bit3 TIE, bit2 TBIE, bit7 UPCL), SSR +3
+ * likely), SCR +1 (bit4 RIE, bit3 TIE, bit2 TBIE, bit1 RXE, bit0 TXE,
+ * bit7 UPCL), SSR +3
  * (bit2 RDRF, bit1 TDRE, bit0 TBI), DR +4/5, BGR +6, FCR0 +0xC, FCR1 +0xD
  * (bit2 FDRQ, bit1 FTIE), FBYTE +0xE. Interrupt TX mode spins *while*
  * TDRE = 1 after a DR write, so TDRE drops for PENTAX_UART_TX_NS.
@@ -549,6 +550,14 @@ static void pentax_uart_rx(void *opaque, const uint8_t *buf, int size)
 {
     PentaxUart *u = opaque;
 
+    /*
+     * SCR.RXE clear: the receiver is off and the byte is lost. B sets and
+     * clears ch5 RXE by its NAND "serial input" flag (K-1 II 0x40201661,
+     * KP 0x40301639); without it the shell must not hear the host.
+     */
+    if (!(u->r[1] & 2)) {
+        return;
+    }
     u->rx[u->rx_head % 128] = buf[0];
     u->rx_cnt = 1;
     pentax_uart_update(u);
