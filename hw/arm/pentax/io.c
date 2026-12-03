@@ -748,7 +748,8 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
         } else if (pa == 0xD0002028) {
             word = pentax_strap(pa, word, 0x03, pentax_board_id);
         } else if (pa == 0xD0002024) {
-            word = pentax_strap(pa, word, 0x02, 0x02);      /* door shut */
+            /* the card door, high = closed: sub-MCU CpuSwitch byte 0 bit 7 */
+            word = pentax_strap(pa, word, 0x02, pentax_mcu_sw[0] >> 6 & 2);
         } else if (pa == 0xD0002034) {
             word = pentax_strap(pa, word, 0x01, pentax_gpkeys >> 2);
         }
@@ -974,6 +975,7 @@ static const PentaxKey pentax_kmap[] = {
     { Q_KEY_CODE_SPC,         PK_GP,     0x01 },
     { Q_KEY_CODE_A,           PK_GP,     0x02 },    /* AF button */
     { Q_KEY_CODE_P,           PK_MCUSW0, 0x04 },    /* Playback */
+    { Q_KEY_CODE_D,           PK_MCUSW0, 0x80, true },  /* card door */
     { Q_KEY_CODE_Q,           PK_PWR,    0x01, true },  /* main sw */
 };
 

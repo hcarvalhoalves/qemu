@@ -27,7 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
- *        [,jack=0|1|2|3][,board-id=0..15]
+ *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off]
  *        [-drive if=sd,format=raw,file=sd.img]
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
  *   firmware the user update flashed there is decoded to 0x40000000 and
@@ -627,6 +627,17 @@ static void pentax_set_keys_log(Object *obj, const char *v, Error **errp)
     pentax_keys_log_path = *v ? g_strdup(v) : NULL;
 }
 
+static bool pentax_get_door(Object *obj, Error **errp)
+{
+    return !(pentax_mcu_sw[0] & 0x80);
+}
+
+static void pentax_set_door(Object *obj, bool open, Error **errp)
+{
+    pentax_mcu_sw[0] = open ? pentax_mcu_sw[0] & ~0x80
+                            : pentax_mcu_sw[0] | 0x80;
+}
+
 static char *pentax_get_stop_on(Object *obj, Error **errp)
 {
     return g_strdup(pentax_stop_on ? pentax_stop_on : "");
@@ -692,6 +703,12 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
         "KP only: the plug in the cable switch / microphone jack, sent as "
         "sub-MCU CpuSwitch byte 4: 0 (default) = none, 1 = a plug, "
         "2 = cable switch, 3 = microphone (status screen icon)");
+    object_class_property_add_bool(oc, "door-open", pentax_get_door,
+                                   pentax_set_door);
+    object_class_property_set_description(oc, "door-open",
+        "on = the card door is open at power-on (sub-MCU CpuSwitch byte 0 "
+        "bit 7; KP also GPIO P9.1); default off. Key D opens or closes it "
+        "while the camera runs");
     object_class_property_add_uint8_ptr(oc, "board-id", &pentax_board_id,
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "board-id",
