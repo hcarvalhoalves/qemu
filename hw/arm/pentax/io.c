@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "hw/core/sysbus.h"
 #include "hw/core/cpu.h"
 #include "qemu/cutils.h"
@@ -546,25 +547,42 @@ static void pentax_ap_start(void)
 /*
  * Sub-MCU command 7 is B's SendApertureControlInfo(value, mode)
  * (FUN_405fe714, K-1 II), the body's aperture lever drive: frame byte 2 is
- * the value, byte 3 the mode. Value 0xFF with mode 2 opens the aperture
- * (LV start, after a still; FUN_4057fd08 turns a value of 0 into 0xFF);
- * otherwise the value is the stop-down from the release recipe
- * (CLensService +0x138), seen 0x20 at F8 and 0x24 at F9.51. A lens whose
- * LensInfo item 0x13 is set (FUN_402768f0) gets the aperture over the lens
- * link instead (FUN_4027693c), never command 7. Logged on each change.
- * ponytail: logged only, the lens takes no position from it (upgrade:
- * map the value to an f-number, use it for the still).
+ * the value, byte 3 the mode. A lens whose LensInfo item 0x13 is set
+ * (FUN_402768f0) gets the aperture over the lens link instead
+ * (FUN_4027693c), never command 7. Logged on each change.
+ * The value is the stop-down from the lens's open aperture in 1/8 EV, and
+ * 0xFF opens it (LV start, AF, after a still; FUN_4057fd08 turns a value
+ * of 0 into 0xFF). FACT, both bodies, M-mode Av steps in LV against the LV
+ * AE's lens Av (CurrentAv8, K-1 II LV AE object +0xBE0, next to MinAv8
+ * +0xBDC, the open aperture): with af=1 (the F1.4 ROM, MinAv8 8) value =
+ * Av8 - 8 - 2 (F8 0x26, F11 0x2E, F5.6 0x1E, F14.7 0x34; the still's
+ * stop-down too), with af=0 (the A lens, MinAv8 20) value = Av8 - 20
+ * (F8 0x1C, F9.5 0x20). Every mode sets the lever (2 LV, 9 LV entry, 0
+ * the still, 5 after it with 0). INF: the 2 is the ROM lens's correction
+ * (where B takes it from is not traced).
+ * ponytail: the lens is at the value at once (no blade travel time).
  */
+static int pentax_lens_av8 = -1;        /* 8 x Av the lens is at; -1 unset */
+
 static void pentax_lens_aperture(const uint8_t *rx)
 {
     static uint16_t last = 0xFFFF;
     uint16_t v = rx[2] << 8 | rx[3];
+    int open = pentax_af ? 8 : 20, corr = pentax_af ? 2 : 0;
 
+    pentax_lens_av8 = rx[2] == 0xFF ? open : open + corr + rx[2];
     if (v != last) {
         last = v;
-        qemu_log("pentax-lens: %.3f s aperture value %02x mode %u\n",
-                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, rx[2], rx[3]);
+        qemu_log("pentax-lens: %.3f s aperture value %02x mode %u: F%.2f\n",
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, rx[2], rx[3],
+                 exp2(pentax_lens_av8 / 16.0));
     }
+}
+
+/* the f-number x 100 the lens is at, 0 before the first command 7 */
+uint32_t pentax_lens_fnum(void)
+{
+    return pentax_lens_av8 < 0 ? 0 : lrint(100 * exp2(pentax_lens_av8 / 16.0));
 }
 
 static void pentax_mcu_gpio(uint32_t old, uint32_t new)

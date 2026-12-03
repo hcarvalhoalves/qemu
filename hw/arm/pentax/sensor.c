@@ -172,14 +172,15 @@ static void pentax_nr_done(void *opaque)
  *    analog gain 4095 / (4095 - code) and the PRO digital gains (u16 Gr
  *    0x20041308 x 0x20040F08 / 0x100 each; the firmware writes them every
  *    LV frame, 0 counts as 1x before that); times (F_raw / F)^2, F the
- *    aperture the LV AE believes the lens is at (mechanism mock +8, below;
- *    none yet = F_raw). The firmware simulates the rest of a set Av on the
- *    sensor (FUN_40235dfc adds the difference to the exposure).
+ *    lens's aperture from sub-MCU command 7 (pentax_lens_fnum, io.c; none
+ *    yet = F_raw): the set Av in M and P, open during LV AF, where the
+ *    firmware takes the open aperture off the exposure itself.
  *  stills: the gains at the readout, times t / T_raw x (F_raw / F)^2 with
- *    the shutter time and f-number the mechanism mock reports: the shutter
- *    is mechanical (timed by the drive task on reload timer ch0, drive.c;
- *    skipped with board ID 0 on the KP) and SHR is at its minimum, so Tv
- *    reaches no modelled image bus, and no lens is modelled.
+ *    the shutter time the mechanism mock reports and the lens's aperture
+ *    (the still's stop-down, command 7 mode 0): the shutter is mechanical
+ *    (timed by the drive task on reload timer ch0, drive.c; skipped with
+ *    board ID 0 on the KP) and SHR is at its minimum, so Tv reaches no
+ *    modelled image bus.
  *  latch: LV takes the sensor's registers (SHR, SVR, analog gain, mode)
  *    as latched at the VD before the last one, so a value written after a
  *    frame end shows one picture later than at once (INF: the real part
@@ -192,7 +193,7 @@ static void pentax_nr_done(void *opaque)
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
 uint32_t pentax_sraw_black = 64;        /* the file's black (DNG BlackLevel) */
-static uint32_t pentax_mech[3];         /* the mechanism mock, see below */
+static uint32_t pentax_mech[1];         /* the mechanism mock, see below */
 
 /*
  * The raw's T (us) and F (x 100) as the firmware's 1/8-EV codes give them,
@@ -346,7 +347,7 @@ static double pentax_lv_k(void)
                          pentax_cis_reg;
     double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain(reg);
     double lt = c->lt_ns;
-    uint32_t t_us, f_c;
+    uint32_t t_us, f_c, f = pentax_lens_fnum();
     const PentaxCisMode *m;
 
     if (c->bus == PENTAX_CIS_NONE) {
@@ -362,30 +363,28 @@ static double pentax_lv_k(void)
     l = MAX(l, 1);
     pentax_sraw_ref(&t_us, &f_c);
     k *= l * lt * 1e-3 * g / (t_us * pentax_sraw_iso / 100);
-    if (pentax_mech[2]) {
-        k *= pow((double)f_c / pentax_mech[2], 2);
+    if (f) {
+        k *= pow((double)f_c / f, 2);
     }
-    if (l != ll || g != lg || pentax_mech[2] != lf) {
+    if (l != ll || g != lg || f != lf) {
         qemu_log("pentax: cis lines %" PRId64 " gain %.3f F %.2f: %.4g of "
                  "the raw\n", l, g,
-                 (pentax_mech[2] ?: f_c) / 100.0, k);
+                 (f ?: f_c) / 100.0, k);
         ll = l;
         lg = g;
-        lf = pentax_mech[2];
+        lf = f;
     }
     return k;
 }
 
 /*
- * Shutter and lens (mock). The picture takes neither from the drive model
- * (drive.c): k1hle reports what the firmware set (its job 7) to PENTAX_MECH,
- * u32 each, 0 = not reported (then the raw's own T or F, i.e. no change):
- *  +0 the still's shutter time in us, +4 its f-number x 100 (at each
- *    CaptureBayer entry);
- *  +8 the f-number x 100 the LV AE believes the lens is at (each LV AE
- *    run; the firmware has no other lens state the board could see).
+ * Shutter (mock). The still does not take its shutter time from the drive
+ * model (drive.c): k1hle reports what the firmware set (its job 7) to
+ * PENTAX_MECH +0, the still's shutter time in us (u32, at each CaptureBayer
+ * entry; 0 = not reported, then the raw's own T). The lens's f-number comes
+ * from sub-MCU command 7 (pentax_lens_fnum, io.c), in LV and for stills.
  * ponytail: a mailbox for the HLE, not a device; upgrade with the shutter's
- * timer and magnet outputs and a lens model.
+ * timer and magnet outputs.
  */
 #define PENTAX_MECH 0x1F000000
 
@@ -428,7 +427,7 @@ static const MemoryRegionOps pentax_mech_ops = {
  * frame is the file's size; others are only logged, except the K-1 II
  * viewfinder AE sensor's (pitch 0x260, see the AE sensor below), skipped. pentax_sraw_at = the frame's line 0. Samples scale by k =
  * 2^scene-ev x gain / (ISO_raw / 100) x t / T_raw x (F_raw / F)^2 (gain at
- * the readout, see the CIS above; t, F from the mechanism mock):
+ * the readout, see the CIS above; t from the mechanism mock, F the lens's):
  * (v - 64) x k + black, clipped to 0..16382 - black, black = the trim
  * unit's +0x0C (FACT, K-1 II: 0x40 at ISO 400, 0x400 at ISO 6400, as the
  * DNGs' BlackLevel, which rises from 64 above ISO 800; their WhiteLevel is
@@ -450,8 +449,8 @@ static double pentax_still_k(void)
     if (pentax_mech[0]) {
         e *= (double)pentax_mech[0] / t_us;
     }
-    if (pentax_mech[1]) {
-        e *= pow((double)f_c / pentax_mech[1], 2);
+    if (pentax_lens_fnum()) {
+        e *= pow((double)f_c / pentax_lens_fnum(), 2);
     }
     return e;
 }
@@ -514,7 +513,7 @@ static void pentax_sraw_readout(int n)
     cpu_enable_ticks();
     qemu_log("pentax: sensor-raw readout -> 0x%08x pitch %u %ux%u line %u "
              "x %.3f black %d (t %u us, F %.2f, gain %.3f)\n", a, p,
-             w, h, ph, e, bl, pentax_mech[0], pentax_mech[1] / 100.0,
+             w, h, ph, e, bl, pentax_mech[0], pentax_lens_fnum() / 100.0,
              pentax_cis_gain(pentax_cis_reg));
     pentax_sraw_at = a - ph * w * 2;
 }

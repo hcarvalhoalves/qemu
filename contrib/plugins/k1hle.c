@@ -33,30 +33,26 @@
  * 6. (gone) No auto power off: TriggerShutDown 0x404B41B0 returned at once
  *    for cause 1; the same first-boot setup sets Auto Power Off = Off.
  * 7. Exposure report, to the board's mechanism mock 0x1F000000 (sensor.c,
- *    u32 words), so the sensor-raw picture follows the shutter and lens the
+ *    u32 words), so the sensor-raw still follows the shutter time the
  *    firmware believes it drove. ponytail: stands in for the shutter
- *    timing and the lens, which the board has neither of.
+ *    timing, which the board does not take from the drive task yet.
  *    - At CaptureBayer's entry (FUN_40389180, r1 = the shot's recipe): +0
- *      shutter time in us, +4 f-number x 100. The recipe holds APEX codes,
+ *      shutter time in us; the f-number is only logged (the board's lens
+ *      takes it from sub-MCU command 7). The recipe holds APEX codes,
  *      code = 8 x APEX + 68: Tv at +0x0C, Av at +0x10 (FACT, recipe dumps:
  *      Tv 0x7C 1/125, 0x81 1/200; Av 0x74 F8, 0x79 F10). The ISO, from
  *      the u16 Sv code after Tv, ISO = 100 x 2^((code - 32) / 8) (FACT,
  *      K-1 II dumps: 0x20 ISO 100, 0x28 200, 0x30 400, 0x38 800), is only
  *      logged.
- *    - +8 f-number x 100 of the aperture the LV AE believes the lens is
- *      at, cfg +0x88 (u16, 8 x Av; 0x30 in M at F8, 0x14 in P = wide
- *      open): read at each LV AE run (FUN_40235dfc, cfg = [r0 + 8]) and
- *      taken from r8 at its two stores (strh r8, [r0, #0x88] at
- *      0x402369F8 / 0x40236B44), where the AE also adds the change to the
- *      exposure (FACT), so the lens and the sensor move together; read at
- *      the next run only, the change came about 5 frames after the
- *      compensation and threw the P-mode AE off by up to 3 EV.
+ *    - (gone) +8, the f-number the LV AE believed the lens at (hooks LVAE,
+ *      LVS1, LVS2 on FUN_40235dfc and its two stores of cfg +0x88): the
+ *      board's lens now follows sub-MCU command 7 (io.c), the value B
+ *      drives the aperture lever with, which matches that belief in M and
+ *      P and also opens the lens for LV AF.
  * PENTAX KP 1.31 (model=kp), at the KP addresses in fnpcs[1], found by
  *    matching the K-1 II code.
  *    Job 7: CaptureBayer FUN_40932ca8, Tv at recipe +0x44, Av at +0x48
- *    (1/80 0x77, F6.3 0x6F); LV AE FUN_408ec7f4, cfg = [r0 + 0xC], Av at
- *    +0x84, stores 0x408ED488 / 0x408ED5D4 (by code match with the
- *    K-1 II's).
+ *    (1/80 0x77, F6.3 0x6F).
  * first-boot=skip (opt-in, for tests on a new NAND; off by default): the
  *    old jobs 3 and 6 come back so a camera that never ran its first-boot
  *    setup starts in mode 1 and stays on. MARK writes 0xA55A5AA5 into the
@@ -80,11 +76,11 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-enum { RGATE, CAPT, LVAE, LVS1, LVS2, NFN };
+enum { RGATE, CAPT, NFN };
 /* Hook PCs per firmware: [0] K-1 II 2.51, [1] KP 1.31 (model=kp). */
 static const uint64_t fnpcs[2][NFN] = {
-    { 0x402bdb14, 0x40389180, 0x40235dfc, 0x402369f8, 0x40236b44 },
-    { 0x4045f68c, 0x40932ca8, 0x408ec7f4, 0x408ed488, 0x408ed5d4 },
+    { 0x402bdb14, 0x40389180 },
+    { 0x4045f68c, 0x40932ca8 },
 };
 /*
  * Hook guard: FNV-1a of the 16 stock bytes at each hooked PC, checked once
@@ -95,27 +91,24 @@ static const uint64_t fnpcs[2][NFN] = {
  * function.
  */
 static const char *const fnname[NFN] = {
-    "RGATE", "CAPT", "LVAE", "LVS1", "LVS2",
+    "RGATE", "CAPT",
 };
 static const uint32_t fnsum[2][NFN] = {
-    { 0x00b3fa9d, 0x191ec52a, 0x99b95b21, 0x3cbfa664, 0x3cbfa664 },
-    { 0xdb96b52e, 0xc5668372, 0xede1d0d1, 0xbc27c260, 0xbc27c260 },
+    { 0x00b3fa9d, 0x191ec52a },
+    { 0xdb96b52e, 0xc5668372 },
 };
 static uint64_t checked;    /* bit i: fnsum[mdl][i] done */
-/*
- * Per-firmware constants (job 7): the Tv and Av bytes in CaptureBayer's
- * recipe and the LV AE's cfg pointer and lens Av.
- */
+/* Per-firmware constants (job 7): CaptureBayer's recipe Tv and Av bytes */
 static const struct {
-    uint32_t tv, av, aecfg, aeav;
+    uint32_t tv, av;
 } mdls[2] = {
-    { 0x0c, 0x10, 0x08, 0x88 },
-    { 0x44, 0x48, 0x0c, 0x84 },
+    { 0x0c, 0x10 },
+    { 0x44, 0x48 },
 };
 static const uint64_t *fnpc = fnpcs[0];
 static int mdl;
-static struct qemu_plugin_register *rg[8];
-static const char *rn[] = { "r0", "r1", "r2", "r3", "lr", "cpsr", "r4", "r8" };
+static struct qemu_plugin_register *rg[7];
+static const char *rn[] = { "r0", "r1", "r2", "r3", "lr", "cpsr", "r4" };
 
 static uint32_t rdm(uint32_t a)
 {
@@ -221,35 +214,15 @@ static void hit(unsigned int vcpu, void *ud)
         }
         return;
     }
-    if (fn >= CAPT) {
-        static uint32_t lv;
+    if (fn == CAPT) {
         g_autoptr(GByteArray) b = g_byte_array_new();
         uint32_t m[3], tv;
 
-        if (fn != CAPT) {
-            uint32_t cfg = fn == LVAE ? rdm(rd(0) + mdls[mdl].aecfg) : 0;
-            uint32_t av = rd(7);            /* at a store, r8 = new Av */
-
-            if (fn == LVAE) {
-                if (cfg < 0x40000000 || cfg >= 0x80000000) {
-                    return;             /* not set up (rdm gives 0) */
-                }
-                av = rdm(cfg + mdls[mdl].aeav);
-            }
-            m[0] = av & 0xffff ? lrint(100 * exp2((av & 0xffff) / 16.0)) : 0;
-            if (m[0] == lv) {
-                return;                 /* once per change, not per frame */
-            }
-            lv = m[0];
-            g_byte_array_append(b, (guint8 *)m, 4);
-            qemu_plugin_write_memory_hwaddr(0x1f000008, b);
-            return;
-        }
         tv = rdm(r1 + mdls[mdl].tv);        /* u16 Tv, u16 Sv */
         m[0] = lrint(1e6 * exp2((68 - (int)(tv & 0xff)) / 8.0));
         m[1] = lrint(100 * exp2(((int)(rdm(r1 + mdls[mdl].av) & 0xff) - 68)
                                 / 16.0));
-        g_byte_array_append(b, (guint8 *)m, 8);
+        g_byte_array_append(b, (guint8 *)m, 4);
         qemu_plugin_write_memory_hwaddr(0x1f000000, b);
         m[2] = lrint(100 * exp2(((int)(tv >> 16 & 0xff) - 32) / 8.0));
         g_autofree char *s = g_strdup_printf(
@@ -312,7 +285,7 @@ static void vcpu_init(qemu_plugin_id_t id, unsigned int vcpu)
     for (guint i = 0; i < l->len; i++) {
         qemu_plugin_reg_descriptor *d =
             &g_array_index(l, qemu_plugin_reg_descriptor, i);
-        for (int r = 0; r < 8; r++) {
+        for (int r = 0; r < 7; r++) {
             if (!strcmp(d->name, rn[r])) {
                 rg[r] = d->handle;
             }

@@ -222,6 +222,7 @@ uint8_t pentax_lens_xfer(uint8_t out);
 bool pentax_af_sync(hwaddr pa, bool wr);
 void pentax_af_motor(void);
 double pentax_af_lens(void);
+uint32_t pentax_lens_fnum(void);
 void pentax_tmr_pulse(int ch, unsigned n);
 extern uint32_t pentax_af_focus;
 void pentax_af_wr(hwaddr pa);
