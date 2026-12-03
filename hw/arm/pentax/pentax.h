@@ -184,6 +184,7 @@ uint32_t pentax_lr(void);
 
 /* machine properties */
 extern uint8_t pentax_osd_top, pentax_honor_force;
+extern uint32_t pentax_h264_fill;    /* codec.c */
 extern int pentax_ev_q12;
 /* sensor-raw-exposure T:ISO:F */
 extern double pentax_sraw_t, pentax_sraw_iso, pentax_sraw_f;

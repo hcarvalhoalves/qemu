@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/host-utils.h"
+#include "qemu/units.h"
 #include "system/cpu-timers.h"
 #include "pentax.h"
 
@@ -450,10 +451,12 @@ static void pentax_jpg_done(void *opaque)
  */
 #define H264_W(i) (pentax_d0 + 0x18000 + 2 * (i))
 #define H264_QP 24
+#define H264_FRAME_MAX (4 * MiB)    /* h264-fill's cap on one frame */
 
 static uint32_t pentax_h264_sta;
 static uint8_t pentax_h264_q[3][16], pentax_h264_n[3]; /* req, free, done */
 static uint32_t pentax_h264_wp, pentax_h264_idr;
+static uint32_t pentax_h264_avg;       /* the ARM's average rate, kb/s */
 static QEMUTimer *pentax_h264_t;
 #define PENTAX_DPB 4
 static bool pentax_h264_dec;                    /* decode memory map */
@@ -1152,6 +1155,40 @@ static void pentax_h264_decode(void)
     cpu_enable_ticks();
 }
 
+/*
+ * h264-fill=PCT: grow each frame's slice to PCT % of the ARM's average
+ * rate (W+0x2008, kb/s) over the frame's duration (its PTS step), with
+ * cabac_zero_word-style 00 00 03 runs after the RBSP, which the board's
+ * decoder and players ignore. For bit-rate patch tests: the mosaic is far
+ * below any real rate, so the unit buffers, the card-full stop and
+ * EditEncodeStream (no bounds check) only see real sizes with it.
+ * ponytail: every frame gets the same share; a real GOP's I frame is
+ * larger, which only matters per unit (one GOP), not per frame.
+ */
+uint32_t pentax_h264_fill;
+static uint32_t pentax_h264_pts = UINT32_MAX;
+
+static size_t pentax_h264_pad(uint8_t *o, size_t n, uint32_t *sz,
+                              const uint8_t *vraw)
+{
+    /* 90 kHz PTS, its low 15 bits at Vraw +0xC bits 16-30 (FACT, log) */
+    uint32_t pts = ldl_be_p(vraw + 12) >> 16;
+    uint32_t d = (pts - pentax_h264_pts) & 0x7FFF;
+    uint64_t want;
+
+    if (pentax_h264_pts == UINT32_MAX || d > 9000) {
+        d = 3003;                                   /* first frame: 29.97 */
+    }
+    pentax_h264_pts = pts;
+    want = (uint64_t)pentax_h264_avg * 125 * pentax_h264_fill / 100 * d / 90000;
+    want = MIN(want, H264_FRAME_MAX);
+    for (; n < want; n += 3, sz[3] += 3) {
+        o[n] = o[n + 1] = 0;
+        o[n + 2] = 3;
+    }
+    return n;
+}
+
 static void pentax_h264_encode(void *opaque)
 {
     hwaddr work = PENTAX_GPIO(0xD0014188) + 0x40000000ULL;
@@ -1175,7 +1212,8 @@ static void pentax_h264_encode(void *opaque)
     for (i = 0; i < pentax_h264_n[0]; i++) {
         uint8_t bank = pentax_h264_q[0][i], vraw[16], vs[0x60] = { 0 };
         uint8_t *in = g_malloc(w * h * 3 / 2);
-        uint8_t *o = g_malloc(w * h / 256 * 240 + 4096);
+        uint8_t *o = g_malloc(w * h / 256 * 240 + 4096 +
+                              (pentax_h264_fill ? H264_FRAME_MAX + 3 : 0));
         uint32_t sz[4], nal[16] = { 0 };
         size_t n;
         int k;
@@ -1186,12 +1224,15 @@ static void pentax_h264_encode(void *opaque)
                   (hwaddr)bank * PENTAX_GPIO(0xD00141A8) + ysz, in + w * h,
                   w * h / 2);
         n = pentax_h264_frame(in, w, h, o, sz);
+        PENTAX_RD(work + 0x40 * bank, vraw, sizeof(vraw));
+        if (pentax_h264_fill) {
+            n = pentax_h264_pad(o, n, sz, vraw);
+        }
         if (pentax_h264_wp + n + 8 > rsize) {
             pentax_h264_wp = 0;  /* never wrap a frame, the ARM can */
         }
         if (n + 8 <= rsize) {    /* else only free the input */
             PENTAX_WR(ring + pentax_h264_wp, o, n);
-            PENTAX_RD(work + 0x40 * bank, vraw, sizeof(vraw));
             memcpy(vs, vraw, 4);                /* frame number */
             stl_be_p(vs + 4, 0x1000000 | (ldl_be_p(vraw + 4) & 0x10000));
             memcpy(vs + 8, vraw + 8, 8);        /* PTS */
@@ -1229,6 +1270,17 @@ static void pentax_h264_cmd(uint32_t cmd)
     switch (cmd) {
     case 0x100:                     /* encode / decode set-up */
         pentax_h264_wp = pentax_h264_dserial = pentax_h264_dbusy = 0;
+        if (!pentax_h264_dec) {
+            hwaddr work = PENTAX_GPIO(0xD0014188) + 0x40000000ULL;
+            uint8_t p[6];
+
+            PENTAX_RD(work + 0x2004, p, sizeof(p));
+            pentax_h264_avg = lduw_be_p(p + 4);
+            pentax_h264_pts = UINT32_MAX;
+            qemu_log("pentax-h264: encode rate mode %u peak %u avg %u "
+                     "(W+0x2004/6/8)\n", lduw_be_p(p), lduw_be_p(p + 2),
+                     pentax_h264_avg);
+        }
         memset(pentax_h264_n, 0, sizeof(pentax_h264_n));
         break;
     case 1:                         /* Vraw EncReq: queue the banks */

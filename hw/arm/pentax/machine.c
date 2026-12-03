@@ -27,7 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
- *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off]
+ *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off][,h264-fill=PCT]
  *        [-drive if=sd,format=raw,file=sd.img]
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
  *   firmware the user update flashed there is decoded to 0x40000000 and
@@ -675,6 +675,11 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "honor-force",
         "1 = blank the LCD while 0x200C5410 bit 0 (forced black) is set");
+    object_class_property_add_uint32_ptr(oc, "h264-fill", &pentax_h264_fill,
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "h264-fill",
+        "pad each encoded movie frame to this % of the firmware's average "
+        "bit rate (0 = off: the mosaic's own size), to test rate patches");
     object_class_property_add_str(oc, "sensor-raw", pentax_get_sraw,
                                   pentax_set_sraw);
     object_class_property_set_description(oc, "sensor-raw",
