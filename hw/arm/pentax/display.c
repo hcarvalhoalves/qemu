@@ -227,6 +227,16 @@ static void pentax_lcd_frame(void *opaque)
  * semi-planar) and the playback image reach it through a CPU copy
  * (FUN_402ecf34). Colours are BT.601 full range (JFIF, as decoded; the
  * firmware's black is Y 0, CbCr 0x80, FUN_402ecd1c).
+ * Highlight alert (the main input unit's level alarm, register names from
+ * B's dump FUN_4056BB04; SetLevelAlarm FUN_405EE65C): +0x310 [15:0] the
+ * high level (0xFFFF off; the alert on writes 0xFE00 | 0xFF for 8-bit
+ * input), +0x318 bit 0 enable, +0x318 [31:16] / +0x31C [15:0] / [31:16]
+ * its Y / Cb / Cr << 8 (palette entry 0x15, red), +0x328 [5:0] / [13:8]
+ * the display period minus 1 in frames (LCD: 60 / 2 - 1 = 29 each). A
+ * main-layer pixel above the level is drawn in that colour while the
+ * period's first half runs. ponytail: which field is on and which off is
+ * not known (equal here); the low alarm (+0x310 [31:16], +0x320/+0x324)
+ * is never enabled (low level 0) and not drawn.
  * ponytail: NV12 only, every area and the main layer are placed at (0,0),
  * and the plane order (osd-top) and the forced-black bit 0x200C5410 bit 0
  * (honor-force) are unverified knobs. Upgrade: area positions.
@@ -244,6 +254,14 @@ static void pentax_lcd_main(uint32_t *fb, int pitch)
     uint8_t yl[PENTAX_LCD_W], cl[PENTAX_LCD_W + 1];
     int x, y;
 
+    uint32_t lv = PENTAX_W20(0x200C4310) & 0xFFFF;
+    uint32_t hc = PENTAX_W20(0x200C431C), per = PENTAX_W20(0x200C4328);
+    int on = (per & 0x3F) + 1, off = (per >> 8 & 0x3F) + 1;
+    bool alert = (PENTAX_W20(0x200C4318) & 1) &&
+                 muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                          PENTAX_LCD_HZ, NANOSECONDS_PER_SECOND) %
+                 (on + off) < on;
+
     if (!(PENTAX_W20(0x200C4100) & 1) || PENTAX_W20(0x200C4200) != 4) {
         return;
     }
@@ -253,9 +271,16 @@ static void pentax_lcd_main(uint32_t *fb, int pitch)
                   (w + 1) & ~1);
         for (x = 0; x < w; x++) {
             int l = yl[x] << 16, cb = cl[x & ~1] - 128, cr = cl[x | 1] - 128;
-            int r = (l + 91881 * cr) >> 16;
-            int g = (l - 22554 * cb - 46802 * cr) >> 16;
-            int b = (l + 116130 * cb) >> 16;
+            int r, g, b;
+
+            if (alert && (yl[x] << 8 | 0xFF) > lv) {
+                l = (PENTAX_W20(0x200C4318) >> 24) << 16;
+                cb = (hc >> 8 & 0xFF) - 128;
+                cr = (hc >> 24) - 128;
+            }
+            r = (l + 91881 * cr) >> 16;
+            g = (l - 22554 * cb - 46802 * cr) >> 16;
+            b = (l + 116130 * cb) >> 16;
 
             fb[y * pitch + x] = MIN(MAX(r, 0), 255) << 16 |
                                 MIN(MAX(g, 0), 255) << 8 | MIN(MAX(b, 0), 255);
