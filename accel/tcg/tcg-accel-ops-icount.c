@@ -40,22 +40,15 @@ static int64_t icount_get_limit(void)
 
     if (replay_mode != REPLAY_MODE_PLAY) {
         /*
-         * Include all the timers, because they may need an attention.
-         * Too long CPU execution may create unnecessary delay in UI.
-         */
-        deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
-                                              QEMU_TIMER_ATTR_ALL);
-        /*
-         * Check realtime timers, because they help with input processing.
-         * Not with sleep=off: a host-time deadline would end the slice,
+         * Include all the virtual timers, because they may need an
+         * attention.  Realtime timers are left out: they run in the main
+         * loop, which the vCPU thread does not hold the BQL against while
+         * it executes, and a host-time deadline here would end the slice,
          * and so pick where the round-robin switches vCPUs, at a point
          * that depends on the host (e.g. a display's refresh timer).
          */
-        if (icount_sleep) {
-            deadline = qemu_soonest_timeout(deadline,
-                    qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
-                                               QEMU_TIMER_ATTR_ALL));
-        }
+        deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                              QEMU_TIMER_ATTR_ALL);
 
         /*
          * Maintain prior (possibly buggy) behaviour where if no deadline

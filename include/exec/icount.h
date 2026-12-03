@@ -75,8 +75,6 @@ void icount_start_warp_timer(void);
  * vCPU idle: only then may a sleep=off warp run outside that thread.
  */
 extern bool icount_vcpu_waiting;
-/* False with -icount sleep=off: virtual time never follows host time. */
-extern bool icount_sleep;
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 
