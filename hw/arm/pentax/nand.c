@@ -199,21 +199,31 @@ void pentax_nand_load(const char *path)
 
 /* ---- Boot from the NAND: a model of the pre-loader ----------------------
  * The real boot ROM / IPL that starts the camera is not in any image we
- * have (ARCHITECTURE.md, "How it boots"). FACT, the layout the user
- * update writes (B FUN_40514C98 / FUN_40898674, run on this board):
- * block 0 holds a map of 128 u16 physical block numbers at main +0x1000
- * and a 4-entry map of logical blocks 0x3C..0x3F at +0x800; logical block
- * i (128 KiB of main data, pages in order) is update file bytes 0x200 +
- * i * 0x20000.., in physical blocks 1..0xBF; the stream there is the
- * vendor LZ77 format (pdecomp.py) whose decoded image is what B and A
- * run at 0x40000000 (both cores enter at the body's image B entry).
- * INF (the model): the pre-loader follows the 128-entry map, decodes the
- * stream to 0x40000000 and starts the cores, as -bios plain.bin did.
- * A missing or bad map, or a stream the decoder rejects, does not boot:
- * an error and exit 1, no fallback.
- * ponytail: the 4-entry map is only checked against the 128-entry one
- * (what reads it is unseen); a stored block (0xE000) is 0x6000 bytes, as
- * in every PRIME IV stream; no bad-block check of the mapped blocks.
+ * have (ARCHITECTURE.md, "How it boots", "The pre-loader"). FACT, the
+ * layout the user update writes (B FUN_40514C98 / FUN_40898674, run on
+ * this board): block 0 holds a map of 128 u16 physical block numbers at
+ * main +0x1000 and a 4-entry map of logical blocks 0x3C..0x3F at +0x800;
+ * logical block i (128 KiB of main data, pages in order) is update file
+ * bytes 0x200 + i * 0x20000.., in physical blocks 1..0xBF; the stream
+ * there is the vendor LZ77 format (pdecomp.py) whose decoded image is what
+ * B and A run at 0x40000000 (both cores enter at the body's image B entry).
+ * FACT, the KP's factory SD Writer (image +0, 0x400012C8 / 0x40001024):
+ * block 0 is the boot block, page 0 a "FUJITSU!" header with NAND and DDR
+ * parameters (written at ECC level 4; B reads it back the same way and
+ * takes its ECC level from header +0x10C), page 1 (+0x800) the LUT of the
+ * "sram code" (at most 4 blocks), page 2 (+0x1000) the LUT of the "sdram
+ * code" (at most 128 blocks): 1024 u16 physical blocks each, 0xFFFF
+ * filled; bad blocks are skipped by the writers, so the LUT is all the
+ * reader needs.
+ * INF (the model): the pre-loader follows page 2's LUT, decodes the stream
+ * to 0x40000000 and starts the cores, as -bios plain.bin did. The stream
+ * must end before logical block 0x3C: page 1 names logical 0x3C..0x3F
+ * (the sram-code area; every factory stream ends far below it). A missing
+ * or bad map, or a stream the decoder rejects, does not boot: an error and
+ * exit 1, no fallback.
+ * ponytail: page 0 is not checked (an update never writes it; the factory
+ * values are unknown); page 1 is only checked against page 2; a stored
+ * block (0xE000) is 0x6000 bytes, as in every PRIME IV stream; no ECC.
  */
 #define PENTAX_NAND_BLK (PENTAX_NAND_PPB * PENTAX_NAND_MAIN)  /* main bytes */
 #define PENTAX_IMAGE_MAX (32 * MiB)
@@ -295,6 +305,13 @@ void pentax_nand_boot(void)
     if (n || !out->len || out->len > PENTAX_IMAGE_MAX) {
         why = g_strdup_printf("the stream does not decode (block %u at 0x%x)",
                               nlz + nraw, p - 2);
+        g_byte_array_free(out, true);
+        pentax_nand_noboot(why);
+    }
+    if (p > 0x3C * PENTAX_NAND_BLK) {
+        why = g_strdup_printf("the stream ends at 0x%x, in logical block "
+                              "0x3C..0x3F (the sram-code area block 0's "
+                              "page 1 names)", p);
         g_byte_array_free(out, true);
         pentax_nand_noboot(why);
     }
