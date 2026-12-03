@@ -645,6 +645,7 @@ static bool pentax_develop(void)
      */
     int ofs = sextract32(PENTAX_W20(0x20041A04), 0, 11);
     int c, x, y, i;
+    uint32_t um = 0x811C9DC5;
     uint32_t cs = PENTAX_W20(0x20061104) >> 16 & 3, xo = cs == 1 || cs == 2;
     uint32_t yo = cs == 1 || cs == 3, wbr = PENTAX_W20(0x2006004C);
     uint32_t wbg = PENTAX_W20(0x20060050), lv0 = PENTAX_W20(0x20060054);
@@ -696,13 +697,26 @@ static bool pentax_develop(void)
     for (i = 0; i < nt; i++) {
         g_thread_join(th[i]);
     }
-    /* set.sh waits on this line; EE/CLPF: the unmodelled stages' controls */
+    /*
+     * set.sh waits on this line; EE/CLPF: the unmodelled stages' controls.
+     * UNMOD: FNV-1a of every unmodelled stage's registers (NR, edge, curves,
+     * colour LPF, CSY: 0x20060880..0x20060BDF, names from B's dump) and the
+     * edge tables (0x24124800..0x241255FF), so a patch or setting that only
+     * reaches them still shows as a change here.
+     */
+    for (i = 0x60880; i < 0x60BE0; i++) {
+        um = (um ^ pentax_w20[i]) * 0x01000193;
+    }
+    for (i = 0x4124800; i < 0x4125600; i++) {
+        um = (um ^ pentax_w20[i]) * 0x01000193;
+    }
     qemu_log("pentax: sensor-raw: develop %ux%u+%u+%u YWCTL %x "
-             "EE %x/%x CLPF %x PZSFTA2 %d WB %x/%x OFS %x/%x LV %x/%x\n",
+             "EE %x/%x CLPF %x PZSFTA2 %d WB %x/%x OFS %x/%x LV %x/%x "
+             "UNMOD %08x\n",
              ww, wh, hs, vs, ctl,
              PENTAX_W20(0x20060900), PENTAX_W20(0x20060980),
              PENTAX_W20(0x20060BA0), ofs, wbr, wbg, PENTAX_W20(0x20060040),
-             PENTAX_W20(0x20060044), lv0, lv1);
+             PENTAX_W20(0x20060044), lv0, lv1, um);
     yl = g_malloc(8192);
     cl = g_malloc(8192);
     if (ctl & 1) {                                              /* YW0 */
