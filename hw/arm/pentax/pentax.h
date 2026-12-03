@@ -213,7 +213,6 @@ bool pentax_mcu_selected(void);
 uint8_t pentax_mcu_xfer(uint8_t out);
 uint8_t pentax_sric_xfer(uint8_t out);
 uint8_t pentax_dpu_xfer(uint8_t out);
-extern uint8_t pentax_af;
 bool pentax_m100_selected(void);
 uint8_t pentax_m100_xfer(uint8_t out);
 uint8_t pentax_lens_xfer(uint8_t out);
@@ -242,6 +241,9 @@ void pentax_kbd_init(void);
 /* drive.c: the release drive's motors and cam switches */
 void pentax_drive_sync(hwaddr pa);
 uint32_t pentax_drive_gpio(hwaddr pa, uint32_t word);
+void pentax_drive_magnets(uint32_t old, uint32_t val);
+extern uint32_t pentax_shutter_us;
+extern unsigned pentax_cis_mode_n;
 
 /* nand.c: Denali NAND, DMA ch0 */
 uint32_t pentax_nand_rd(hwaddr pa, uint32_t val);

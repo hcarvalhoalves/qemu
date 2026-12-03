@@ -1,6 +1,6 @@
 /*
  * PENTAX PRIME IV board: the M100 AF sensor's line-sensor readout and the
- * body AF motor (af=on; the M100 link and the lens ROM are in io.c, AF
+ * body AF motor (the M100 link and the lens ROM are in io.c, AF
  * hardware).
  *
  * FACT (K-1 II 2.51 image A, AfDriver / AfSensorReadout / AfMotor
@@ -573,17 +573,17 @@ static int af_which(hwaddr pa)
 {
     int i;
 
-    for (i = 0; pentax_af && i < 2; i++) {
+    for (i = 0; i < 2; i++) {
         if (pa >= af_udc[i].base && pa < af_udc[i].base + 0x18) {
             return i;
         }
     }
-    if (pentax_af && ((pa >= 0x2C012010 && pa < 0x2C012030) ||
-                      (pa >= 0x2C011020 && pa < 0x2C011030))) {
+    if ((pa >= 0x2C012010 && pa < 0x2C012030) ||
+        (pa >= 0x2C011020 && pa < 0x2C011030)) {
         return 1;               /* the motor's PWM ch1 / ch2 and timer ch2 */
     }
-    return pentax_af && ((pa >= AF_DMA && pa < AF_DMA + 0x20) ||
-                         (pa >= AF_PXCLK && pa < AF_PXCLK + 0x10)) ? 0 : -1;
+    return (pa >= AF_DMA && pa < AF_DMA + 0x20) ||
+           (pa >= AF_PXCLK && pa < AF_PXCLK + 0x10) ? 0 : -1;
 }
 
 /*

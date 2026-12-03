@@ -26,7 +26,7 @@
  * Usage: -M pentax-k1ii|pentax-kp[,mmio-log=FILE][,osd-top=0|1]
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
- *        [,af=0|1][,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
+ *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
  *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off]
  *        [-drive if=sd,format=raw,file=sd.img]
  *   The board boots from the NAND alone (nand.c, pentax_nand_boot): the
@@ -191,10 +191,15 @@ static void pentax_win_write(void *opaque, hwaddr addr, uint64_t val,
     hwaddr pa = w->base + addr;
     uint32_t p0b = pentax_d0 ? PENTAX_GPIO(0xD000202C) : 0;
     uint32_t cs0 = pentax_d0 ? PENTAX_GPIO(0xD0002038) : 0;
+    uint32_t mag;
 
     pentax_af_sync(pa, true);
     pentax_drive_sync(pa);
+    mag = ldl_le_p(w->mem + (addr & ~3ULL));
     stn_le_p(w->mem + addr, size, val);
+    if ((pa & ~3ULL) == 0xD0002004) {
+        pentax_drive_magnets(mag, ldl_le_p(w->mem + (addr & ~3ULL)));
+    }
     pentax_af_wr(pa);
     pentax_display_wr(w, addr, pa, val);
     pentax_sensor_wr(w, addr, pa, val);
@@ -689,14 +694,6 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor-raw-black",
         "the sensor-raw frame's black level (its DNG BlackLevel, default "
         "64); the frame is rebased to black 64 at load");
-    object_class_property_add_uint8_ptr(oc, "af", &pentax_af,
-                                        OBJ_PROP_FLAG_READWRITE);
-    object_class_property_set_description(oc, "af",
-        "1 = AF hardware: the M100 AF sensor and its line-sensor readout, "
-        "A's 1 ms AF tick, the body AF motor and an F 50mm F1.4 AF lens "
-        "(K-1 II: AF-S and AF-C focus on scene-focus, the AF beep plays, "
-        "focus-priority release waits for focus; default); "
-        "0 = no AF sensor and an A lens, MF only");
     object_class_property_add_uint8_ptr(oc, "jack", &pentax_mcu_sw[4],
                                         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "jack",
@@ -719,7 +716,7 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_uint32_ptr(oc, "scene-focus", &pentax_af_focus,
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "scene-focus",
-        "with af=1, the lens position at which the subject is sharp, in AF "
+        "the lens position at which the subject is sharp, in AF "
         "motor pulses from the infinity end (0-1200, default 400); "
         "settable at run time (qom-set, or keys N / B: 50 pulses nearer / "
         "farther, 10 with Shift)");

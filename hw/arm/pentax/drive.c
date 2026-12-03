@@ -61,9 +61,31 @@
  * INF: so the KP's mirror cam is the K-1 II's with three counted edges a
  * run, and reverse drive turns a separate charge cam (one-way clutches):
  * P6.1 falls and rises, then P6.2 toggles four times. Traced runs: three
- * viewfinder stills (af=1 and af=0), live-view entry, a live-view still
+ * viewfinder stills (with and without AF), live-view entry, a live-view still
  * and exit, with no "SEQUENCE TIMEOUT", "OverRun" or "Mechanical
  * Initialize" message.
+ * FACT (both bodies, GPIO traces of M-mode viewfinder stills at 1/60,
+ * 1/125 and 1/250 s): the shutter's curtain magnets are 0xD0002004 bits 0
+ * (first curtain) and 1 (second), set while held. The drive task clears
+ * bit 0 (K-1 II FUN_406712d0 on drive +0x410, KP lr 0x4073b3dc), runs the
+ * Tv count on reload timer ch0 (K-1 II ctrl 0x1402, 0xCDC0 at 1/125 s,
+ * 27 MHz / 4; KP 0xCDFF) and on its underflow clears bit 1 (+0x414): 1/125
+ * s measured 7831 us (K-1 II) and 7836 us (KP) between the two. Before
+ * the Tv count it runs a short one (K-1 II 0x82, KP 0x87: 19-20 us).
+ * INF: that short count makes up for the first curtain starting later
+ * after its release than the second (DRV_CURTAIN_LAG_US).
+ * So the still's shutter time is the time from the first curtain's
+ * release to the second's, less that lag (pentax_shutter_us, sensor.c),
+ * whatever times it (one ch0 period, extra periods for slow speeds).
+ * The KP's live-view still releases only the second curtain (the first
+ * opened at live-view entry) after the CIS has switched to its still
+ * mode: the sensor starts that exposure itself (INF: an electronic first
+ * curtain), which is not modelled, so a CIS mode change while open gives
+ * 0, the raw's own T (FACT, KP 1.31 traces: no timer, CIS or GPIO write
+ * 1/125 s before the second curtain's release). ponytail: upgrade by
+ * finding the KP's still-mode exposure start.
+ * Measured against the Tv set in M: 1/30 31216 us, 1 s 999912 us (K-1
+ * II), 1/6000 173 us (KP); 1/1000 995 us (K-1 II, +1.8%).
  * ponytail: a cam is a list of switch edges in drive units (DrvEdge), the
  * motor a first-order speed (DRV_TAU driving, DRV_TAU_BRAKE braking) with
  * DRV_UPS units per second at full drive, and the clutches have DRV_PLAY
@@ -85,6 +107,7 @@
 #define DRV_TAU 0.003           /* s, speed time constant, driving */
 #define DRV_TAU_BRAKE 0.0005    /* s, braking (both outputs equal) */
 #define DRV_PLAY 1.0            /* units of motor play between the clutches */
+#define DRV_CURTAIN_LAG_US 20   /* the first curtain's extra start lag */
 
 /* a cam edge: at this position switch sw toggles */
 typedef struct {
@@ -286,6 +309,29 @@ void pentax_drive_sync(hwaddr pa)
             timer_mod(drv_tm, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       DRV_POLL_NS);
         }
+    }
+}
+
+/* B writes the curtain magnets 0xD0002004: a cleared bit releases one */
+uint32_t pentax_shutter_us;             /* the last still's, 0 = none yet */
+
+void pentax_drive_magnets(uint32_t old, uint32_t val)
+{
+    static int64_t open;
+    static unsigned mode_n;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t rel = old & ~val;
+
+    if (rel & 1) {
+        open = now;
+        mode_n = pentax_cis_mode_n;
+    }
+    if (rel & 2 && open) {
+        pentax_shutter_us = mode_n != pentax_cis_mode_n ? 0 :
+            MAX((now - open) / 1000 - DRV_CURTAIN_LAG_US, 1);
+        open = 0;
+        qemu_log("pentax: %.3f s shutter open %u us\n", now / 1e9,
+                 pentax_shutter_us);
     }
 }
 

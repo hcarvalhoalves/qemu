@@ -554,10 +554,9 @@ static void pentax_ap_start(void)
  * 0xFF opens it (LV start, AF, after a still; FUN_4057fd08 turns a value
  * of 0 into 0xFF). FACT, both bodies, M-mode Av steps in LV against the LV
  * AE's lens Av (CurrentAv8, K-1 II LV AE object +0xBE0, next to MinAv8
- * +0xBDC, the open aperture): with af=1 (the F1.4 ROM, MinAv8 8) value =
+ * +0xBDC, the open aperture): with the F1.4 ROM lens (MinAv8 8) value =
  * Av8 - 8 - 2 (F8 0x26, F11 0x2E, F5.6 0x1E, F14.7 0x34; the still's
- * stop-down too), with af=0 (the A lens, MinAv8 20) value = Av8 - 20
- * (F8 0x1C, F9.5 0x20). Every mode sets the lever (2 LV, 9 LV entry, 0
+ * stop-down too). Every mode sets the lever (2 LV, 9 LV entry, 0
  * the still, 5 after it with 0). INF: the 2 is the ROM lens's correction
  * (where B takes it from is not traced).
  * ponytail: the lens is at the value at once (no blade travel time).
@@ -568,9 +567,7 @@ static void pentax_lens_aperture(const uint8_t *rx)
 {
     static uint16_t last = 0xFFFF;
     uint16_t v = rx[2] << 8 | rx[3];
-    int open = pentax_af ? 8 : 20, corr = pentax_af ? 2 : 0;
-
-    pentax_lens_av8 = rx[2] == 0xFF ? open : open + corr + rx[2];
+    pentax_lens_av8 = rx[2] == 0xFF ? 8 : 8 + 2 + rx[2];
     if (v != last) {
         last = v;
         qemu_log("pentax-lens: %.3f s aperture value %02x mode %u: F%.2f\n",
@@ -679,7 +676,7 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  * boot again); the other power-block bits stay released.
  */
 /*
- * AF hardware, only with af=on (default off: today's MF-only body).
+ * AF hardware (always modelled).
  * FACT (K-1 II 2.51 image A, decompile and traces):
  *  - M100 (the viewfinder phase-detection AF sensor) on MFS ch3 CSIO, chip
  *    select GPIO 0xD0002044 bit1 low (FUN_4007d3d0 / FUN_4007d8c8). A
@@ -705,7 +702,6 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  *  - The line-sensor readout and the body AF motor are in af.c.
  * ponytail: the M100 is a register file (reads return 0).
  */
-uint8_t pentax_af = 1;
 static uint8_t pentax_m100_reg[256], pentax_m100_cmd;
 static unsigned pentax_m100_pos, pentax_lens_pos;
 static const uint8_t pentax_lens_rom[16] = {
@@ -716,7 +712,7 @@ static const uint8_t pentax_lens_rom[16] = {
 
 bool pentax_m100_selected(void)
 {
-    return pentax_af && pentax_d0 && !(PENTAX_GPIO(0xD0002044) & 2);
+    return pentax_d0 && !(PENTAX_GPIO(0xD0002044) & 2);
 }
 
 uint8_t pentax_m100_xfer(uint8_t out)
@@ -790,11 +786,10 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
          * A FUN_4003fcc4 @0x4003fce8: bit 2 set = M100 SP pull-up missing
          * ("M100 No Connect"), so A starts its forced 1 ms timer and hands
          * the AF block to B (FUN_40037874); else LV's AF lock FUN_4024cb44
-         * spins. With af=on: the M100's SP line (above).
+         * spins. Here: the M100's SP line (above).
          */
-        word = (word & ~4u) |
-               (!pentax_af || pentax_m100_reg[0xFD] & 1 ? 4 : 0);
-    } else if (pa == 0xD0002014 && pentax_af) {
+        word = (word & ~4u) | (pentax_m100_reg[0xFD] & 1 ? 4 : 0);
+    } else if (pa == 0xD0002014) {
         word = (word & ~0x10u) | (pentax_m100_reg[0xFE] & 1 ? 0x10 : 0);
     } else if (pa == 0xD0002028) {
         if (pentax_body->sric) {
@@ -830,9 +825,7 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
                 pentax_ap_t = 0;
             }
         }
-        if (pentax_af) {
-            word = (word & ~0x20u) | (PENTAX_LENS_C & 2 ? 0x20 : 0);
-        }
+        word = (word & ~0x20u) | (PENTAX_LENS_C & 2 ? 0x20 : 0);
     }
     return pentax_drive_gpio(pa, word);
 }
@@ -857,7 +850,7 @@ static unsigned pentax_dpu_pos;
 static uint8_t pentax_dpu_cmd, pentax_dpu_regs[0x20];
 static uint8_t pentax_keys[4], pentax_reg1 = 0xFF;
 
-/* MFS ch0 CSIO byte: the lens ROM stream (af=on, see AF hardware) */
+/* MFS ch0 CSIO byte: the lens ROM stream (see AF hardware) */
 uint8_t pentax_lens_xfer(uint8_t out)
 {
     uint8_t s = pentax_dpu_regs[0x18];
@@ -870,7 +863,7 @@ uint8_t pentax_lens_xfer(uint8_t out)
      * for ever on RDRF; with 0 (no flash) neither happens. INF: an empty
      * hot shoe reads 0.
      */
-    if (!pentax_af || (s & 0x84) != 0x80) {
+    if ((s & 0x84) != 0x80) {
         return 0;
     }
     return pentax_lens_pos >= sizeof(pentax_lens_rom) ?
@@ -945,11 +938,11 @@ uint8_t pentax_dpu_xfer(uint8_t out)
         pentax_dpu_regs[r] = out;
         return 0;
     }
-    if (pentax_af && r == 0x19) {
+    if (r == 0x19) {
         return (pentax_dpu_regs[r] & 0xE0) | 0x08 | (PENTAX_LENS_C >> 4 & 7) |
                (PENTAX_LENS_C & 1) << 4;
     }
-    if (pentax_af && r == 1 && pentax_dpu_regs[0x11] & 1) {
+    if (r == 1 && pentax_dpu_regs[0x11] & 1) {
         return (pentax_reg1 & ~1) | (PENTAX_LENS_C >> 2 & 1);
     }
     if (r == 0) {

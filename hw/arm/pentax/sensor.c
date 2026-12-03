@@ -176,11 +176,10 @@ static void pentax_nr_done(void *opaque)
  *    yet = F_raw): the set Av in M and P, open during LV AF, where the
  *    firmware takes the open aperture off the exposure itself.
  *  stills: the gains at the readout, times t / T_raw x (F_raw / F)^2 with
- *    the shutter time the mechanism mock reports and the lens's aperture
- *    (the still's stop-down, command 7 mode 0): the shutter is mechanical
- *    (timed by the drive task on reload timer ch0, drive.c; skipped with
- *    board ID 0 on the KP) and SHR is at its minimum, so Tv reaches no
- *    modelled image bus.
+ *    t the time the shutter was open (pentax_shutter_us, drive.c: the
+ *    curtain magnets the drive task releases, timed on reload timer ch0;
+ *    skipped with board ID 0 on the KP) and the lens's aperture (the
+ *    still's stop-down, command 7 mode 0); SHR is at its minimum.
  *  latch: LV takes the sensor's registers (SHR, SVR, analog gain, mode)
  *    as latched at the VD before the last one, so a value written after a
  *    frame end shows one picture later than at once (INF: the real part
@@ -193,12 +192,12 @@ static void pentax_nr_done(void *opaque)
  */
 double pentax_sraw_t = 1.0 / 125, pentax_sraw_iso = 100, pentax_sraw_f = 8;
 uint32_t pentax_sraw_black = 64;        /* the file's black (DNG BlackLevel) */
-static uint32_t pentax_mech[1];         /* the mechanism mock, see below */
 
 /*
  * The raw's T (us) and F (x 100) as the firmware's 1/8-EV codes give them,
  * from the nominal 1/3-EV value (1/125 s = Tv 7 = 7812 us, F6.3 = Av 5 1/3
- * = 6.44), computed as k1hle does, so an equal setting gives k = 1 exactly.
+ * = 6.44), so an equal setting gives k = 1 within the shutter's timing
+ * (1/125 s opens 7804-7821 us, drive.c).
  * ponytail: half-stop values (1/90, F6.7) snap to the third-stop grid.
  */
 static void pentax_sraw_ref(uint32_t *t_us, uint32_t *f_c)
@@ -210,6 +209,7 @@ static void pentax_sraw_ref(uint32_t *t_us, uint32_t *f_c)
 }
 
 static uint8_t pentax_cis_reg[0x1000];
+unsigned pentax_cis_mode_n;         /* CIS readout mode changes so far */
 static uint8_t pentax_cis_lat[2][0x1000];   /* at the last VD, the one before */
 static bool pentax_cis_latched;
 static uint8_t pentax_cis_buf[8];
@@ -228,6 +228,7 @@ static void pentax_cis_frame(const uint8_t *b, unsigned n)
     if (r < sizeof(pentax_cis_reg)) {
         if (r == c->mode_reg && pentax_cis_reg[r] != b[n - 1]) {
             qemu_log("pentax: cis mode %02x\n", b[n - 1]);
+            pentax_cis_mode_n++;
         }
         pentax_cis_reg[r] = b[n - 1];
     }
@@ -378,39 +379,6 @@ static double pentax_lv_k(void)
 }
 
 /*
- * Shutter (mock). The still does not take its shutter time from the drive
- * model (drive.c): k1hle reports what the firmware set (its job 7) to
- * PENTAX_MECH +0, the still's shutter time in us (u32, at each CaptureBayer
- * entry; 0 = not reported, then the raw's own T). The lens's f-number comes
- * from sub-MCU command 7 (pentax_lens_fnum, io.c), in LV and for stills.
- * ponytail: a mailbox for the HLE, not a device; upgrade with the shutter's
- * timer and magnet outputs.
- */
-#define PENTAX_MECH 0x1F000000
-
-static uint64_t pentax_mech_rd(void *opaque, hwaddr a, unsigned size)
-{
-    return a / 4 < ARRAY_SIZE(pentax_mech) ? pentax_mech[a / 4] : 0;
-}
-
-static void pentax_mech_wr(void *opaque, hwaddr a, uint64_t v, unsigned size)
-{
-    if (a / 4 < ARRAY_SIZE(pentax_mech)) {
-        pentax_mech[a / 4] = v;
-    }
-}
-
-static const MemoryRegionOps pentax_mech_ops = {
-    .read = pentax_mech_rd,
-    .write = pentax_mech_wr,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 8,
-    .impl.min_access_size = 4,
-    .impl.max_access_size = 4,
-};
-
-/*
  * sensor-raw: the readout. A PWCHn TRG (0x20044900 + n * 0x100 = xx01, n 0
  * or 1) writes the frame of trim unit s = PWS +4 (0x20044100 + s * 0x100):
  * PTRMVW +0x58 lines of PTRMHW +0x5C u16 samples, from sensor line PTRMVS
@@ -427,7 +395,7 @@ static const MemoryRegionOps pentax_mech_ops = {
  * frame is the file's size; others are only logged, except the K-1 II
  * viewfinder AE sensor's (pitch 0x260, see the AE sensor below), skipped. pentax_sraw_at = the frame's line 0. Samples scale by k =
  * 2^scene-ev x gain / (ISO_raw / 100) x t / T_raw x (F_raw / F)^2 (gain at
- * the readout, see the CIS above; t from the mechanism mock, F the lens's):
+ * the readout, see the CIS above; t the shutter's open time, F the lens's):
  * (v - 64) x k + black, clipped to 0..16382 - black, black = the trim
  * unit's +0x0C (FACT, K-1 II: 0x40 at ISO 400, 0x400 at ISO 6400, as the
  * DNGs' BlackLevel, which rises from 64 above ISO 800; their WhiteLevel is
@@ -446,8 +414,8 @@ static double pentax_still_k(void)
     uint32_t t_us, f_c;
 
     pentax_sraw_ref(&t_us, &f_c);
-    if (pentax_mech[0]) {
-        e *= (double)pentax_mech[0] / t_us;
+    if (pentax_shutter_us) {
+        e *= (double)pentax_shutter_us / t_us;
     }
     if (pentax_lens_fnum()) {
         e *= pow((double)f_c / pentax_lens_fnum(), 2);
@@ -513,7 +481,7 @@ static void pentax_sraw_readout(int n)
     cpu_enable_ticks();
     qemu_log("pentax: sensor-raw readout -> 0x%08x pitch %u %ux%u line %u "
              "x %.3f black %d (t %u us, F %.2f, gain %.3f)\n", a, p,
-             w, h, ph, e, bl, pentax_mech[0], pentax_lens_fnum() / 100.0,
+             w, h, ph, e, bl, pentax_shutter_us, pentax_lens_fnum() / 100.0,
              pentax_cis_gain(pentax_cis_reg));
     pentax_sraw_at = a - ph * w * 2;
 }
@@ -1604,7 +1572,7 @@ static void pentax_afd_frame(void)
     double d, f, k;
     int n;
 
-    if (!pentax_af || (PENTAX_W20(0x20042000) & 3) != 1 || !w1 || !h1 ||
+    if ((PENTAX_W20(0x20042000) & 3) != 1 || !w1 || !h1 ||
         w1 > 8192 || h1 > 8192 || !fv || !fh) {
         return;
     }
@@ -2603,15 +2571,10 @@ static void pentax_bars(const PentaxRawGeo *g)
     pentax_sraw_len = (gsize)g->w * g->h * 2;
 }
 
-/* sensor-raw (or the bars), the mechanism mock (machine init) */
+/* sensor-raw (or the bars) (machine init) */
 void pentax_sensor_load(void)
 {
-    MemoryRegion *mr = g_new(MemoryRegion, 1);
     size_t i;
-
-    memory_region_init_io(mr, NULL, &pentax_mech_ops, NULL, "mech",
-                          sizeof(pentax_mech));
-    memory_region_add_subregion(get_system_memory(), PENTAX_MECH, mr);
 
     if (pentax_sraw_path &&
         !g_file_get_contents(pentax_sraw_path, (gchar **)&pentax_sraw,

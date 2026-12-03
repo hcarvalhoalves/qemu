@@ -27,7 +27,7 @@
  * state for L. V = sw_movie (row 2 bit 6), the same kind of toggle: set,
  * the GUI enters movie live view (modes 2, 3); again, back to stills.
  * Row 1 bit 5 is sw_afmode, the AF/MF lever: J toggles it (set: the status
- * screen shows MF, with af=1 a half-press drives no AF). From board ID 2
+ * screen shows MF and a half-press drives no AF). From board ID 2
  * (a production KP reads 0x0F) A's scan FUN_400d2600 takes sw_raw,
  * sw_afmdsel and sw_afmode from row 0 bits 3, 4, 5 (bitmap byte 1 bits 4,
  * 5, 2; the scan below ID 2 from row 2 bit 3, row 1 bits 4, 5) and

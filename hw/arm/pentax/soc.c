@@ -67,8 +67,8 @@ static uint32_t pentax_tmr_count(int ch, uint32_t ctrl)
  * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2)
  * and INTE, then writes UF = 0, which drops the line
  * here, (reload + 1) counts after the start.
- * af=on adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2, the AF
- * motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
+ * The AF hardware adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2,
+ * the AF motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
  * AfMotor OnInterrupt FUN_40051634; af.c).
  * Event-count mode (ctrl bits 11-10 = 3; A's AF motor writes 0xC8F, then
  * reload 0xFFFF): the channel counts the TIN pin's edges down from the
@@ -108,7 +108,7 @@ static bool pentax_tmr_uf_now(uint8_t *mem, int ch, uint32_t ctrl)
 
 static bool pentax_tmr_evmode(int ch)
 {
-    return pentax_af && pentax_tmr_mem &&
+    return pentax_tmr_mem &&
            (ldl_le_p(pentax_tmr_mem + ch * 16) >> 10 & 3) == 3;
 }
 
@@ -854,8 +854,7 @@ void pentax_soc_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         }
     }
     if (pa >= 0x2C011000 && pa < 0x2C0110A0 && !(pa & 0xF) &&
-        ((pentax_body->tmr_irqs | (pentax_af ? 0x26 : 0)) >> ((pa >> 4) & 0xF) &
-         1)) {
+        ((pentax_body->tmr_irqs | 0x26) >> ((pa >> 4) & 0xF) & 1)) {
         pentax_tmr_write(w->mem + addr - (pa - 0x2C011000), (pa >> 4) & 0xF,
                          val);
     }

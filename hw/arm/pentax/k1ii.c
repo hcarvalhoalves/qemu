@@ -11,7 +11,7 @@
  * OK (common), 1-4 left/right/up/down, 5 INFO, 6 MENU; row 1 bit 0 LV,
  * bit 2 sw_afmode, the AF/MF lever (switch id 8, location table: bitmap
  * byte 1 bit 2; idle 0 = AF, rows idle {FF, FB, FF, FF}; J toggles it, set:
- * the status screen shows MF and, with af=1, a half-press drives no AF;
+ * the status screen shows MF and a half-press drives no AF;
  * A's debug command FUN_400c0208 "emulate AFMode switch" sets id 8);
  * row 1 bit 1 the still/movie lever (id 0xC = bitmap byte 1 bit 7, set by
  * A's "emulate Movie switch" FUN_400c0290; V toggles it, set: movie live
