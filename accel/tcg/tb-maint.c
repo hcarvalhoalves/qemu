@@ -30,6 +30,7 @@
 #include "accel/tcg/cpu-ops.h"
 #include "tb-internal.h"
 #include "system/tcg.h"
+#include "system/cpus.h"
 #include "tcg/tcg.h"
 #include "tb-hash.h"
 #include "tb-context.h"
@@ -805,6 +806,7 @@ void tb_flush__exclusive_or_serial(void)
     tb_remove_all();
 
     tcg_region_reset_all();
+    tb_io_insns_forget(0, -1);
     /* XXX: flush processor icache at this point if cache flush is expensive */
     qatomic_inc(&tb_ctx.tb_flush_count);
     qemu_plugin_flush_cb();
@@ -1138,6 +1140,7 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
     TranslationBlock *tb;
     PageForEachNext n;
     bool current_tb_modified = false;
+    bool code_hit = false;
     TranslationBlock *current_tb = NULL;
 
     /* Range may not cross a page. */
@@ -1177,12 +1180,16 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
                 cpu_restore_state_from_tb(cpu, current_tb, retaddr);
             }
             tb_phys_invalidate__locked(tb);
+            code_hit = true;
         }
     }
 
     /* if no code remaining, no need to continue to use slow writes */
     if (!p->first_tb) {
         tlb_unprotect_code(start);
+    }
+    if (code_hit && qemu_in_vcpu_thread()) {
+        tb_io_insns_forget(start, last);
     }
 
     if (unlikely(current_tb_modified)) {

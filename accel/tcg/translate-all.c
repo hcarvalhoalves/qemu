@@ -608,6 +608,29 @@ bool tb_io_insn_ends_tb(const TranslationBlock *tb, vaddr pc)
            g_hash_table_contains(io_insns, (gpointer)(uintptr_t)phys);
 }
 
+static gboolean io_insn_in_range(gpointer key, gpointer value, gpointer data)
+{
+    tb_page_addr_t phys = (uintptr_t)key;
+    const tb_page_addr_t *range = data;
+
+    return phys >= range[0] && phys <= range[1];
+}
+
+/*
+ * Forget the I/O instructions in [@start, @last]: the code there was
+ * rewritten or flushed.  A stale entry would only end a TB early, which
+ * is still correct, so callers outside the vCPU thread (DMA) skip this
+ * rather than race with the translator.
+ */
+void tb_io_insns_forget(tb_page_addr_t start, tb_page_addr_t last)
+{
+    tb_page_addr_t range[2] = { start, last };
+
+    if (io_insns && g_hash_table_size(io_insns)) {
+        g_hash_table_foreach_remove(io_insns, io_insn_in_range, range);
+    }
+}
+
 /*
  * In deterministic execution mode, instructions doing device I/Os
  * must be at the end of the TB.
