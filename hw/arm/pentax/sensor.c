@@ -1268,17 +1268,20 @@ static void pentax_aewd_frame(void);
  * while CaptureBayer holds the lock the drive's mirror-down event waits
  * on; on the VD grid (the still's 85.4 ms readout frame, then 67 ms) that
  * took 334 ms and the drive's 190 ms sequence limit ran out in P, Av and
- * Tv ("SEQUENCE TIMEOUT", "S250 DriveError!!(1)"); now about 135 ms. The
- * AE pair PWCH0/1 then ends its frames on this grid too (5 ms after the
- * VSYNC, as on the VD grid).
+ * Tv ("SEQUENCE TIMEOUT", "S250 DriveError!!(1)"); now about 130 ms.
  * ponytail: PENTAX_AES_MIN_US is a calibration knob, not the sensor's:
  * group 0's real 1.7-5.5 ms frames are more work than B and A keep up
- * with under -icount (P released up to 0.7 s later, and with 8-12 ms "DPU
- * Com Timeout" at LV entry), and 16.7 or 33.4 ms (VD / 4, VD / 2) stopped
- * every metered release (cause not traced; INF: a fixed phase against the
- * 67 ms VD grid). 20 ms gave P, Av and Tv the baseline's exposures at
- * scene-ev -6..3. The K-1 II stays on the VD grid: its AE frames come
- * through PWCH0/1 there, and its metering is calibrated on it.
+ * with under -icount (P released up to 0.7 s later; with 8-12 ms "DPU
+ * Com Timeout" at LV entry). The result is sensitive to it and to where
+ * the AE pair PWCH0/1's frames end (they stay on the VD grid): 16.7 and
+ * 33.4 ms (VD / 4, VD / 2) stopped every metered release, and moving
+ * their frame end onto this grid left LV entry after a viewfinder still
+ * in mode 2 at 20 and 30 ms (INF: a fixed phase against the 67 ms VD
+ * grid; not traced). 20 ms with the VD-grid frame end passed P, Av, Tv
+ * and M viewfinder stills (scene-ev -6..3, several press times, the
+ * baseline's exposures), LV stills and VF / LV / VF sessions. The K-1 II
+ * stays on the VD grid: its AE frames come through PWCH0/1 there, and
+ * its metering is calibrated on it.
  */
 #define PENTAX_AES_MIN_US 20000
 static int64_t pentax_aes_period(void)
@@ -1294,34 +1297,11 @@ static int64_t pentax_aes_period(void)
            MAX(us[n / 7][n % 7], PENTAX_AES_MIN_US) * (int64_t)SCALE_US : 0;
 }
 
-/* AE pair PWCH0/1 (pitch 0x260) of a sensor on its own frame */
-static bool pentax_aes_pw(int n)
-{
-    return pentax_aes_period() && pentax_body->ae_afe_spi &&
-           PENTAX_W20(0x20044920 + n * 0x100) == 0x260;
-}
-
-static bool pentax_aes_end;     /* own frame: next is PWCH0/1's end */
-
 static void pentax_aes_vsync(void *opaque)
 {
     static int64_t due;                 /* this VSYNC's time, own period */
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t p = pentax_aes_period();
-
-    if (pentax_aes_end) {               /* PWCH0/1 end, before the next */
-        pentax_aes_end = false;
-        for (int n = 0; n < 2; n++) {
-            if (pentax_aes_pw(n) &&
-                (PENTAX_W20(0x20044900 + n * 0x100) & 3) == 1 &&
-                !(pentax_pw_pend >> n & 1)) {
-                pentax_pw[n] |= 1;
-            }
-        }
-        pentax_sensor_update();
-        timer_mod(pentax_aes_t, due);
-        return;
-    }
 
     if (pentax_body->ae_ppu_wd && pentax_aes_lat[0x31]) {
         pentax_aewd_frame();            /* the frame that just ended */
@@ -1334,8 +1314,7 @@ static void pentax_aes_vsync(void *opaque)
         return;
     }
     due = (due && due <= now && now - due < p ? due : now) + p;
-    pentax_aes_end = true;
-    timer_mod(pentax_aes_t, now + MIN(5 * SCALE_MS, p / 2));
+    timer_mod(pentax_aes_t, due);
 }
 
 static void pentax_aes_wr(hwaddr pa, uint64_t val)
@@ -1707,9 +1686,6 @@ static void pentax_vd_tick(void *opaque)
             }
             pentax_aes_frame();
             for (int n = 0; n < 6; n++) {         /* free-running PWCHn */
-                if (n < 2 && pentax_aes_pw(n)) {
-                    continue;               /* the AE pair: its own frame */
-                }
                 if ((PENTAX_W20(0x20044900 + n * 0x100) & 3) == 1 &&
                     !(pentax_pw_pend >> n & 1)) {
                     pentax_pw[n] |= 1;
