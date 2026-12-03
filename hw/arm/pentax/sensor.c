@@ -281,10 +281,29 @@ static void pentax_cis_vd(void)
     pentax_cis_latched = true;
 }
 
+/* the readout mode the registers select (PentaxCis.modes), or NULL */
+static const PentaxCisMode *pentax_cis_mode(const uint8_t *reg)
+{
+    const PentaxCis *c = &pentax_body->cis;
+
+    for (unsigned i = 0; i < c->nmodes; i++) {
+        const PentaxCisMode *m = &c->modes[i];
+
+        if (reg[c->mode_reg] == m->val &&
+            (!m->reg2 || reg[m->reg2] == m->val2)) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
 /*
  * The frame the last VD started: its readout mode's VMAX x LT
  * (PentaxCis.modes), at least the board's 67 ms LV pacing (the real LV
- * frames are shorter, KP 16.7 ms). A still's readout frame is longer
+ * frames are shorter, KP 16.7 ms), except in the contrast AF readout
+ * (5 ms on both bodies), whose frames are the AF's samples: at 67 ms
+ * the scan moved 270 pulses a frame and B's hill detector never saw a
+ * peak. A still's readout frame is longer
  * (KP mode 0, 85.4 ms) and starts when the PRO starts taking it
  * (LVDSTRG 0x20040200 = 1, after the exposure, with the capture units;
  * INF), so its VD marks the readout's end. CaptureBayer waits for that
@@ -296,17 +315,12 @@ static void pentax_cis_vd(void)
  */
 static int64_t pentax_vd_period(void)
 {
-    const PentaxCis *c = &pentax_body->cis;
     const uint8_t *reg = pentax_cis_latched ? pentax_cis_lat[0] :
                          pentax_cis_reg;
-    int64_t p = 67 * SCALE_MS;
+    const PentaxCisMode *m = pentax_cis_mode(reg);
+    int64_t p = m ? (int64_t)m->vmax * m->lt_ns : 0;
 
-    for (unsigned i = 0; i < c->nmodes; i++) {
-        if (reg[c->mode_reg] == c->modes[i].val) {
-            p = MAX(p, (int64_t)c->modes[i].vmax * c->modes[i].lt_ns);
-        }
-    }
-    return p;
+    return m && m->af ? p : MAX(p, 67 * SCALE_MS);
 }
 
 /* analog gain in the registers reg x the digital gain PRO applies now */
@@ -333,16 +347,15 @@ static double pentax_lv_k(void)
     double k = pentax_ev_q12 / 4096.0, g = pentax_cis_gain(reg);
     double lt = c->lt_ns;
     uint32_t t_us, f_c;
-    unsigned i;
+    const PentaxCisMode *m;
 
     if (c->bus == PENTAX_CIS_NONE) {
         return k;
     }
-    for (i = 0; i < c->nmodes; i++) {               /* zoom: its timing */
-        if (reg[c->mode_reg] == c->modes[i].val) {
-            vmax = c->modes[i].vmax;
-            lt = c->modes[i].lt_ns;
-        }
+    m = pentax_cis_mode(reg);                       /* zoom, AF: its timing */
+    if (m) {
+        vmax = m->vmax;
+        lt = m->lt_ns;
     }
     l = pentax_cis_field(reg, &c->svr) * vmax + vmax -
         ((int64_t)pentax_cis_field(reg, &c->shr) * c->shr_mul - c->shr_sub);
@@ -1569,12 +1582,19 @@ static void pentax_ahip_frame(void *opaque);
  * ponytail: at each LV frame end the unit measures the IZA LV picture
  * (the window's share of it): sum |dY| along rows (+0x28), down columns
  * (+0x34) and of Y (+0x1C), scaled to the frame's pixel count and the
- * contrast times 1 / (1 + (defocus / AFD_BLUR)^2), defocus = lens -
- * scene-focus in AF pulses; the picture itself stays sharp. INF: which of
- * the summary's two bits is AF (0x10000 here), the units of the results
- * and the filters; AFD_BLUR is the calibration knob.
+ * contrast times AFD_GAIN / (1 + (defocus / AFD_BLUR)^2), defocus = lens
+ * - scene-focus in AF pulses; the picture itself stays sharp. INF: which
+ * of the summary's two bits is AF (0x10000 here), the units of the results
+ * and the filters; AFD_BLUR and AFD_GAIN are the calibration knobs.
+ * B's hill detector (FUN_406e75e8, FACT) takes each window's contrast c,
+ * Y and size S through a noise model (FUN_406e7458): (c / S - 0.068 x
+ * about sqrt(Y / S)) / (Y / S) must rise above its thresholds, so the
+ * colour bars' plain |dY| sums (in focus c / S = 1.9 against a floor of
+ * 0.73 at Y / S = 128) stayed below them. AFD_GAIN 16 puts the bars'
+ * peak at about 0.23; a textured raw reads far more.
  */
 #define AFD_BLUR 40.0                   /* AF pulses that halve contrast */
+#define AFD_GAIN 16.0                   /* contrast per |dY| of the picture */
 
 static void pentax_afd_frame(void)
 {
@@ -1590,7 +1610,7 @@ static void pentax_afd_frame(void)
         return;
     }
     d = (pentax_af_lens() - pentax_af_focus) / AFD_BLUR;
-    f = 1 / (1 + d * d);
+    f = AFD_GAIN / (1 + d * d);
     k = (double)fv * fh / ((double)w1 * h1);
     r = g_malloc(w1 * 2);
     for (n = 0; n < 35; n++) {
@@ -1660,7 +1680,8 @@ static void pentax_vd_tick(void *opaque)
     }
     pentax_vd_phase = !pentax_vd_phase;
     timer_mod(pentax_vd_t, pentax_vd_grid() +
-              (pentax_vd_phase ? 5 * SCALE_MS : pentax_vd_period()));
+              (pentax_vd_phase ? MIN(5 * SCALE_MS, pentax_vd_period() / 2) :
+               pentax_vd_period()));
 }
 
 /* ---- PPU link (mock): MFS ch4 SPI + HDMAC1 0x2C030000, GIC 0x98 ----------

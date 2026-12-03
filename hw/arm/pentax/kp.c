@@ -121,9 +121,12 @@ static const PentaxPpuReply kp_ppu[] = {
  * +0x14, getters 0x409F9FC0..) is in mode 0 outside LV: (1500, 4108), an
  * 85.4 ms frame (FACT, RAM dump at the status screen; INF that 0x04 is
  * mode 0, as modes 0-3 share the record). Its frame times the still's VD.
+ * LV contrast AF writes 0x2C and is mode 17 (540, 666): 5.0 ms at LT =
+ * HMAX x 10511 / 758 ns (FACT, RAM dump during the AF; INF the LT).
  */
 static const PentaxCisMode kp_cis_modes[] = {
     { 0x1C, 3174, 10511 }, { 0x0C, 1482, 22464 }, { 0x04, 4108, 20800 },
+    { 0x2C, 666, 7488, .af = true },
 };
 
 static const PentaxBody kp_body = {

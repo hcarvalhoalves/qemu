@@ -92,10 +92,18 @@ typedef struct {
     uint8_t hbits;
 } PentaxCisField;
 
-/* a readout mode with its own frame timing: CIS register mode_reg = val */
+/*
+ * a readout mode with its own frame timing: CIS register mode_reg = val
+ * (and register reg2 = val2 if reg2 is set; the first match wins); af:
+ * the contrast AF readout, which keeps its own frame rate below the
+ * board's 67 ms LV floor
+ */
 typedef struct {
     uint8_t val;
     uint16_t vmax, lt_ns;
+    uint16_t reg2;
+    uint8_t val2;
+    bool af;
 } PentaxCisMode;
 
 typedef struct {

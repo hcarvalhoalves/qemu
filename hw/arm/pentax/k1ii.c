@@ -73,9 +73,12 @@ static const PentaxPpuReply k1ii_ppu[] = {
  * LV and 0x64 for zoom x2 / x4 (FACT, traces). Movie LV (1080 30p) is
  * mode 5 and 0x64 too (FACT, the table's current mode in RAM). x8-x16
  * write 0x44 (reg 1 = 1, a 1:1 band, sensor.c): its timing is not
- * measured, so its exposure takes LV's.
+ * measured, so its exposure takes LV's. LV contrast AF also writes 0x64,
+ * with register 0x2D = 0x02 where zoom writes 0x08, and is mode 21 (640,
+ * 421, 5.0 ms; FACT, the mode byte +0x9C in a RAM dump during the AF).
  */
 static const PentaxCisMode k1ii_cis_modes[] = {
+    { 0x64, 421, 11881, .reg2 = 0x2D, .val2 = 0x02, .af = true },
     { 0x64, 2808, 11881 },
 };
 
