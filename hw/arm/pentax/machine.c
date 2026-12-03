@@ -790,9 +790,10 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_uint32_ptr(oc, "lens-focal", &pentax_lens_focal,
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "lens-focal",
-        "lens=da: the zoom's focal length in mm (default 35); settable at "
-        "run time (qom-set /machine lens-focal 55), read at the "
-        "firmware's next lens detection");
+        "lens=da: the zoom's focal length in mm (default 35, at most "
+        "2520; the camera reads under 10 as 0 mm); settable at run time "
+        "(qom-set /machine lens-focal 55), read at the firmware's next "
+        "lens detection");
     object_class_property_add_str(oc, "scene-ev", pentax_get_ev,
                                   pentax_set_ev);
     object_class_property_set_description(oc, "scene-ev",

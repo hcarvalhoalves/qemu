@@ -721,8 +721,10 @@ static void pentax_ap_start(void)
  * modelled) and ROM[7] bit 5 adds bytes 0x13-0x1F (kind 0x18: the lens ID
  * is ROM[0x13], series 4 in the MakerNote's LensType). ROM[8] is the focal
  * length, (v >> 2) x 5 << 2 x (v & 3) in 1/8 mm (A FUN_400A34A8, B
- * FUN_403F6AB8); B reads 0 for codes 0x01-0x3D with v & 3 = 1, so below
- * 40 mm only v & 3 = 0 counts. For an F ROM (kind 8) ROM[8] is also the
+ * FUN_403F6AB8); B reads 0 mm for every code below 0x40 (under 10 mm),
+ * whatever v & 3 (F: lens-focal 5, 8 and 9, codes 0x20 0x34 0x38, gave
+ * Exif FocalLength 0; 10 mm, 0x40, gave 10), and the code tops out at
+ * 0xFF, 2520 mm. For an F ROM (kind 8) ROM[8] is also the
  * lens ID key (table at 0x400FF524: 0x51 the F 50mm F1.4). Without a ROM
  * the focal length is the menu's input one (35 mm by default) and C gives
  * the open and minimum aperture: 0x10 F1.4 / F22, 0x04 F2.4 / F45, 0x00
@@ -770,7 +772,7 @@ bool pentax_lens_select(const char *name)
 /* ROM byte i; ROM[8] of a zoom is its focal length code (see above) */
 static uint8_t pentax_lens_rom(unsigned i)
 {
-    unsigned e = pentax_lens_focal * 8;
+    unsigned e = MIN(pentax_lens_focal, 2520) * 8;  /* no *8 wrap */
 
     if (i >= pentax_lens->rom_len) {
         return 0xFF;
