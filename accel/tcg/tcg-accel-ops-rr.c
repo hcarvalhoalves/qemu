@@ -141,6 +141,16 @@ static void rr_deal_with_unplugged_cpus(void)
 
 static void rr_force_rcu(Notifier *notify, void *data)
 {
+    /*
+     * Under icount a slice always ends, at the latest at the next timer
+     * deadline, and that leaves cpu_exec()'s RCU read section, so the grace
+     * period ends without a kick.  A kick from the RCU thread would end the
+     * slice at an instruction that depends on host timing, and so change
+     * where the vCPUs interleave.
+     */
+    if (icount_enabled()) {
+        return;
+    }
     rr_kick_next_cpu();
 }
 
