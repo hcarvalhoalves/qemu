@@ -23,10 +23,19 @@
  *    FUN_400838d8) and the DMA destination and count for the next zone.
  *    The count must stop at 0x16C8 (AF_ADCLK_OVER_COUNT, FUN_4008a55c).
  * INF (FM3-style UDC and DMAC, consistent with every access traced): CCR
- * bit 6 (CTUT) loads the count from reload, bit 3 (UDCC) clears it, both
- * read 0; mode 2 counts both edges of one phase (x2); CONFB SS bits 18-16
- * = 5 at the end of a transfer; the M100 gives one ADCLK pulse per pixel
- * of a line and stops.
+ * bit 6 (CTUT) written 1 loads the count from reload and reads 0; bit 3
+ * (UDCC) written 0 clears the count and reads 1; mode 2 counts both edges
+ * of one phase (x2); CSR bits 1-0 tell the last count's direction, 2 up
+ * and 1 down; CONFB SS bits 18-16 = 5 at the end of a transfer; the M100
+ * gives one ADCLK pulse per pixel of a line and stops.
+ * F (K-1 II B, FocusService, live view's AF drive): B starts each drive
+ * with an explicit UDCC write of 0 (FUN_403e4344(udc, 0)), arms a compare
+ * at +-64999 and reads the pulses gone as count / 2 from 0
+ * (FUN_404c1c38, FUN_404c1e00); its speed is negative when CSR bits 1-0
+ * read 1 while it counts up, or 2 while it counts down (FUN_404c2168).
+ * A changes the CCR only by read-modify-write (0x400F6444). With UDCC
+ * reading 0, B's count kept the last drive's and its speed servo saw the
+ * lens run backwards, so it drove at full duty to the hard stops.
  *  - The pixel clock is PWM 0x2C012C20 (cycle +4, duty +8, control +0xC,
  *    bit 15 CNTE). A runs it at cycle 4 / duty 1, stops it in the compare
  *    handler (control 0x5010, FUN_40040A9C) and starts it again (0xD010,
@@ -98,8 +107,7 @@ static void af_udc_count(AfUdc *u, int n)
         af_hold = u == &af_udc[0] && (csr & 0x40);
     }
     W(u->base, u->cnt);
-    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) |
-      ((n > 0) != (u == &af_udc[1] && pentax_body->af_enc_near_up) ? 1 : 2));
+    W(u->base + 0xC, (csr & ~0x13u) | (u->cmpf ? 0x10 : 0) | (n > 0 ? 2 : 1));
 }
 
 /* true if the write reset the count */
@@ -107,9 +115,9 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
 {
     uint32_t v = R(pa);
 
-    if (pa == u->base + 0x14 && (v & 0x48)) {
+    if (pa == u->base + 0x14 && (v & 0x48) != 0x08) {  /* CTUT or !UDCC */
         u->cnt = v & 0x40 ? R(u->base + 4) & 0xFFFF : 0;
-        W(pa, v & ~0x48u);
+        W(pa, (v & ~0x40u) | 8);
         W(u->base, u->cnt);
         return true;
     } else if (pa == u->base) {
@@ -152,8 +160,7 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * count direction (FUN_40040870: 2 for direction 1, 1 for direction 0) and
  * re-drives |count| / 2 (FUN_40050e8c).
  * INF: so UDC3 counts towards 0 while the motor turns the commanded way,
- * and its direction flags read 2 driving near, 1 driving far (with the
- * opposite, AfMotor re-drove 0x17 pulses for ever); 0x201 is the idle
+ * its direction flags following the count (above); 0x201 is the idle
  * level; ch1 (direction 1) moves the lens towards the closest-focus end;
  * the encoder is on the motor, so the lens follows it through AF_BACKLASH
  * pulses of dead band. The PWM channels: af_pwm_at, below.
@@ -162,7 +169,7 @@ static bool af_udc_wr(AfUdc *u, hwaddr pa)
  * K-1 II positive), reads the count back each tick (0x4006D9E8 /
  * 0x4006E648) and sets the event timer to |count| / 2; the timer counts
  * rising edges (0x4003CCEC: 0x80; 0x100 falling, 0x180 both). INF: the
- * KP's UDC3 counts up driving near, its flags as the K-1 II's. F: with
+ * KP's UDC3 counts up driving near. F: with
  * the K-1 II's sense the count ran away from 0, A read 280 pulses still
  * to go at the subject and drove on to the near hard stop.
  * INF: without inertia the motor stopped dead on the brake: no edge followed
