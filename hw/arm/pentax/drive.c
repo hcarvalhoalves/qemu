@@ -77,13 +77,14 @@
  * So the still's shutter time is the time from the first curtain's
  * release to the second's, less that lag (pentax_shutter_us, sensor.c),
  * whatever times it (one ch0 period, extra periods for slow speeds).
- * The KP's live-view still releases only the second curtain (the first
- * opened at live-view entry) after the CIS has switched to its still
- * mode: the sensor starts that exposure itself (INF: an electronic first
- * curtain), which is not modelled, so a CIS mode change while open gives
- * 0, the raw's own T (FACT, KP 1.31 traces: no timer, CIS or GPIO write
- * 1/125 s before the second curtain's release). ponytail: upgrade by
- * finding the KP's still-mode exposure start.
+ * A live-view still first closes the shutter (the second curtain; the
+ * first opened at live-view entry) after the CIS has switched to its
+ * still mode, then runs both curtains at the Tv (FACT, both bodies:
+ * "shutter open 0 us", then the Tv). Only the KP's first live-view still
+ * after live-view entry skips the second pair, so it gets 0, the raw's
+ * own T (FACT, KP 1.31, M 1/1000: first LV still 0, the next 0 then 977
+ * us; INF: a board state at live-view entry sends it another way, not an
+ * electronic first curtain). ponytail: upgrade by finding why.
  * Measured against the Tv set in M: 1/30 31216 us, 1 s 999912 us (K-1
  * II), 1/6000 173 us (KP); 1/1000 995 us (K-1 II, +1.8%).
  * ponytail: a cam is a list of switch edges in drive units (DrvEdge), the
