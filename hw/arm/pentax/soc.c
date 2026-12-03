@@ -217,14 +217,18 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
  * the sender's time slice is over, where on the SoC it runs alongside.
  * B does not wait for the ack before its next send on mailbox 0
  * (CoreCommunicationService FUN_4032a534 claims SRC, writes the 9 words,
- * sets SEND), so a second send within one slice overwrote the first
+ * sets SEND), so a second send within one slice can overwrite the first
  * unread: B's 0x2800 report followed the GPS button's 0x2A00 switch
- * report by 14 us and A never saw the press. So a claim of a mailbox
- * whose message a line has not taken yet ends the claimer's slice, and the
- * receiver runs before the claimer writes the new message. Yielding at
- * every send instead let B answer A's instruction 6 (mailbox 5/6) before
- * A had marked it busy: A then waited 3 s ("WaitBusyAnyCommand ...
- * TimeUp!!!", "InstId 6 is busy") and missed a key.
+ * report by 14 us and A never saw the press. A send that finds the
+ * message untaken is logged (-d guest_errors). Open: no yield fixed it.
+ * Ending the claimer's slice at a claim split FUN_40468bdc's SRC write
+ * from its read-back (B's ack IRQ cleared SRC between them, "[CoreComS]
+ * Assertion failed : ' blRet '" in every K-1 II LV session); ending it
+ * at every send let B answer A's instruction 6 (mailbox 5/6) before A had
+ * marked it busy ("WaitBusyAnyCommand ... TimeUp!!!"); ending it at a
+ * mailbox 0 send still let B overwrite (A did not take it in its slice)
+ * and kept the KP's LV entry in mode 2; halting B until an interrupt
+ * after a mailbox 0 send lost a K-1 II VF still after LV.
  */
 #define PENTAX_IPCU_MB    16
 #define PENTAX_IPCU_LINES 16
@@ -277,12 +281,6 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
     }
     switch (off) {
     case 0x00: /* SRC: claim if free, 0 releases (no owner check) */
-        for (l = 0; val && current_cpu && l < PENTAX_IPCU_LINES; l++) {
-            if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
-                cpu_exit(current_cpu);  /* let line l take the last one */
-                break;
-            }
-        }
         if (val == 0 || MBR(mb, 0) == 0) {
             MBR(mb, 0) = val;
         }
