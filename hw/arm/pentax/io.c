@@ -398,8 +398,14 @@ static void pentax_gps_control(const uint8_t *rx)
     }
     qemu_log("pentax-gps: %.3f s power %u\n",
              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, rx[3]);
-    if (!pentax_gps.on && !rx[3]) {
-        return;                         /* off and staying off: silent */
+    if (pentax_gps.on == !!rx[3]) {
+        /*
+         * Off and staying off: silent. On and staying on (B re-sends power
+         * 1 whenever its GPS users change): keep the 1 s cadence, as an
+         * early page with the same second would restart B's 3-update fix
+         * check (FUN_4063c298).
+         */
+        return;
     }
     pentax_gps.on = rx[3] != 0;
     if (!pentax_gps.t) {
