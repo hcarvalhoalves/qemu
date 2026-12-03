@@ -11,6 +11,7 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "system/runstate.h"
+#include "system/system.h"
 #include "qemu/timer.h"
 #include "qapi/util.h"
 #include "ui/input.h"
@@ -1132,28 +1133,31 @@ uint8_t pentax_lens_xfer(uint8_t out)
  * diffs in M and P): a digit is one byte, a = 0x20 (0x02 in bytes 0-1),
  * other bits per font, one bit of each byte kept for an icon:
  *   bytes 0-3: ISO (100, 200, 400), or EV compensation while E is held
- *     (byte 1 the sign: 0x0D with +0.3 / +0.7, INF '+'); byte 3 bit 2 the
- *     decimal point; byte 2 bit 2 on while ISO or E is held; byte 4 bits 3
- *     and 0 leading 1s (FUN_400c45e4)
+ *     (byte 1 the sign: 0x0D with +0.3 / +0.7, INF '+'), or after a still
+ *     the recordable-images count (F: 10 then 11 on a 256 MiB card, 45
+ *     then 46 on 1 GiB; INF: A's FUN_400c2790 -> FUN_400c4804, slot 1's
+ *     or slot 2's count from B's bytes 0x384..0x38B, until the next
+ *     half-press); byte 3 bit 2 the decimal point; byte 2 bit 2 on while
+ *     ISO or E is held; byte 4 bits 3 and 0 leading 1s (FUN_400c45e4)
  *   bytes 5-7: Tv's denominator (125, 160, 200, 500); byte 7 bit 5 a
  *     leading 1 (0x720)
  *   bytes 9-10: Av (80, 90, 10, 63 = F8.0 F9.0 F10 F6.3); byte 10 bit 1
  *     the decimal point
  *   bytes 11-12: the exposure scale (tables 0x40111B55..0x40111B85)
  *   byte 13 bit 7: in focus (AfAccessor FUN_40029AE0; StatusLcdDisplay's
- *     copy, 0x0D80 at 0x40111BE0)
+ *     copy, 0x0D80 at 0x40111BE0); bit 6 blinks (about every 270 ms)
  * Icon ids (byte << 8 | mask) are the u16 table 0x40111B94..0x40111BEE.
- * A change of bytes 0-15 logs a decoded pentax-vf: line, the in-focus bit
- * its own (F: on with the AF beep, off when the half-press ends), once the
- * next burst starts (A sends the changed frames in order; frames 2-3 change
- * about 8 times a second, so within about 125 ms), stamped with the
- * burst's last frame.
+ * The in-focus bit logs its own pentax-vf: line at the frame that changes
+ * it (F: on with the AF beep, off when the half-press ends). A change of
+ * bytes 0-15 other than byte 13 bits 6-7 logs a decoded line at the end of
+ * A's burst (frame 3, or the next burst's first frame: A sends the changed
+ * frames in order), or at exit if still pending, stamped when logged.
  * ponytail: a log line, no picture; icon names not traced (raw bytes).
  */
 static uint8_t pentax_lcd_in[9], pentax_lcd_fr[4][9];
 static unsigned pentax_lcd_n, pentax_lcd_f = 4;  /* bits in, last frame */
 static uint32_t pentax_lcd_gpio;
-static double pentax_lcd_t;                     /* its time, s */
+static bool pentax_lcd_dirty;                   /* a frame since the log */
 
 /* The segment patterns of 0-9 per digit byte (A's fonts) and the kept bit */
 static const struct {
@@ -1179,8 +1183,7 @@ static char pentax_lcd_char(int i, uint8_t b)
             return '0' + d;
         }
     }
-    return !v ? ' ' : i == 1 && v == 0x0D ? '+' : i == 1 && v == 0x08 ? '-'
-                    : '?';
+    return !v ? ' ' : i == 1 && v == 0x0D ? '+' : '?';
 }
 
 /* the image after a burst of frames (sent in frame order) */
@@ -1192,15 +1195,16 @@ static void pentax_lcd_log(void)
     char *p;
     int i;
 
+    if (!pentax_lcd_dirty) {
+        return;
+    }
+    pentax_lcd_dirty = false;
     memcpy(im, pentax_lcd_fr[0], 7);
     memcpy(im + 7, pentax_lcd_fr[1], 7);
     memcpy(im + 14, pentax_lcd_fr[2], 2);
+    last[13] = (last[13] & 0x3F) | (im[13] & 0xC0);  /* own line, blink */
     if (!memcmp(im, last, 16)) {
         return;
-    }
-    if ((im[13] ^ last[13]) & 0x80) {
-        qemu_log("pentax-vf: %.3f s in focus %s\n", pentax_lcd_t,
-                 im[13] & 0x80 ? "on" : "off");
     }
     memcpy(last, im, 16);
     p = iso;
@@ -1225,9 +1229,10 @@ static void pentax_lcd_log(void)
     }
     *p++ = pentax_lcd_char(10, im[10]);
     *p = 0;
-    qemu_log("pentax-vf: %.3f s Tv [%s] Av [%s] ISO/EV [%s] scale %02x%02x "
-             "bytes %02x%02x%02x%02x%02x %02x%02x%02x%02x %02x %02x%02x%02x\n",
-             pentax_lcd_t, tv, av, iso,
+    qemu_log("pentax-vf: %.3f s Tv [%s] Av [%s] ISO/EV/left [%s] scale "
+             "%02x%02x bytes %02x%02x%02x%02x%02x %02x%02x%02x%02x %02x "
+             "%02x%02x%02x\n",
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, tv, av, iso,
              im[11], im[12], im[0], im[1], im[2], im[3], im[4], im[5], im[6],
              im[7], im[8], im[10], im[13], im[14], im[15]);
 }
@@ -1241,18 +1246,37 @@ static void pentax_lcd_clk(uint32_t v)
     pentax_lcd_gpio = v;
 }
 
+static void pentax_lcd_exit(Notifier *n, void *data)
+{
+    pentax_lcd_log();
+}
+
 static void pentax_lcd_ce(bool rise)
 {
+    static Notifier at_exit = { .notify = pentax_lcd_exit };
+    static bool hooked;
     unsigned dd = pentax_lcd_in[8] >> 6, f = (dd & 1) << 1 | dd >> 1;
 
     if (!rise && pentax_lcd_n == 72 &&
         memcmp(pentax_lcd_fr[f], pentax_lcd_in, 9)) {
+        if (!hooked) {
+            qemu_add_exit_notifier(&at_exit);
+            hooked = true;
+        }
         if (f <= pentax_lcd_f) {
             pentax_lcd_log();           /* a new burst: the last one's end */
         }
+        if (f == 1 && (pentax_lcd_fr[1][6] ^ pentax_lcd_in[6]) & 0x80) {
+            qemu_log("pentax-vf: %.3f s in focus %s\n",
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9,
+                     pentax_lcd_in[6] & 0x80 ? "on" : "off");
+        }
         memcpy(pentax_lcd_fr[f], pentax_lcd_in, 9);
         pentax_lcd_f = f;
-        pentax_lcd_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
+        pentax_lcd_dirty = true;
+        if (f == 3) {
+            pentax_lcd_log();           /* the burst's last frame */
+        }
     }
     memset(pentax_lcd_in, 0, sizeof(pentax_lcd_in));
     pentax_lcd_n = 0;
