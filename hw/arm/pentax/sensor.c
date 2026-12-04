@@ -1293,44 +1293,54 @@ static bool pentax_aewd_on(void)
 
 /*
  * The KP's AE sensor frame (PentaxBody.ae_ppu_wd), or 0 to stay on the VD
- * grid. FACT (K-1 II FUN_4052EE58 / FUN_404BA284; the KP has the same
- * tables at 0x40A9F884): AFE register 0x10 [4:0] is the readout mode n =
- * 7 x group + m (group 0 short integrations, 1 and 2 the 50 / 60 Hz
- * flicker groups; 21, 0x15, only in AeSensorService's restart) and each
- * m's record holds the group's frame time in us, from which the firmware
- * splits the integration: about 40.0 ms (group 1), 33.4 ms (2) and
- * 1.7-5.5 ms (0). After a still the KP's AeSensorService (FUN_4066A4DC)
- * waits five VSYNCs (FUN_40663648, 1 s timeout each) in modes 0x10 and 0
- * while CaptureBayer holds the lock the drive's mirror-down event waits
- * on; on the VD grid (the still's 85.4 ms readout frame, then 67 ms) that
- * took 334 ms and the drive's 190 ms sequence limit ran out in P, Av and
- * Tv ("SEQUENCE TIMEOUT", "S250 DriveError!!(1)"); now about 130 ms.
- * ponytail: PENTAX_AES_MIN_US is a calibration knob, not the sensor's:
- * group 0's real 1.7-5.5 ms frames are more work than B and A keep up
- * with under -icount (P released up to 0.7 s later; with 8-12 ms "DPU
- * Com Timeout" at LV entry). The result is sensitive to it and to where
- * the AE pair PWCH0/1's frames end (they stay on the VD grid): 16.7 and
- * 33.4 ms (VD / 4, VD / 2) stopped every metered release, and moving
- * their frame end onto this grid left LV entry after a viewfinder still
- * in mode 2 at 20 and 30 ms (INF: a fixed phase against the 67 ms VD
- * grid; not traced). 20 ms with the VD-grid frame end passed P, Av, Tv
- * and M viewfinder stills (scene-ev -6..3, several press times, the
- * baseline's exposures), LV stills and VF / LV / VF sessions. The K-1 II
- * stays on the VD grid: its AE frames come through PWCH0/1 there, and
- * its metering is calibrated on it.
+ * grid. FACT (K-1 II FUN_4052EE58 / FUN_4052ED40 / FUN_404BA284; the KP
+ * has the same tables at 0x40A9B339 / 0x40A9F884): AFE register 0x10 [4:0]
+ * is an index into a list of readout modes n = 7 x group + m (group 0
+ * short integrations, 1 and 2 the 50 / 60 Hz flicker groups; n 35-44 are
+ * special modes, e.g. 39 for a still and 36 for the restart, with no
+ * frame time in the table), and each m's record holds the group's frame
+ * time: 40.0 ms (group 1), 33.4 ms (2) and 1.7-5.5 ms (0). The KP meters
+ * in index 0 (n 0) and 4 (n 7), runs a still in 0x10 (n 39) and stops in
+ * 0x15 (n 36). After a still its AeSensorService (FUN_4066A4DC) waits
+ * five VSYNCs while CaptureBayer holds the lock the drive's mirror-down
+ * event waits on; on the VD grid (85.4 ms, then 67 ms) that took 334 ms
+ * and the drive's 190 ms sequence limit ran out in P, Av and Tv
+ * ("SEQUENCE TIMEOUT", "S250 DriveError!!(1)").
+ * ponytail: each group's period in whole 0.1 ms, group 0 held to
+ * PENTAX_AES_MIN_US and n 35-44 given 33.4 ms; all calibration, not the
+ * sensor's. Group 0's real 1.7-5.5 ms frames are more work than B and A
+ * keep up with under -icount (P released up to 0.7 s later; 8-12 ms gave
+ * "DPU Com Timeout" at LV entry); 16.7 and 33.4 ms there stopped every
+ * metered release; n 35-44 on the VD grid brought the SEQUENCE TIMEOUT
+ * back. LV entry's "DPU Com Timeout" (CaptureP's 100 ms wait for a PPU
+ * reply, FUN_406D1770) depends on this grid's phase at the 0.1 ms level:
+ * the table's 40.004 ms for n 7 gave it at 7 of 8 entry times, 40.000 at
+ * none (INF: a race on the PPU link; not traced). The AE pair PWCH0/1's
+ * frames stay on the VD grid. The K-1 II stays on the VD grid: its AE
+ * frames come through PWCH0/1 there, and its metering is calibrated on
+ * it.
  */
 #define PENTAX_AES_MIN_US 20000
+
+/* register 0x10 [4:0], an index into the list at 0x40A3CB13 (KP 0x40A9B339) */
+static int pentax_aes_n(uint32_t r10)
+{
+    static const uint8_t num[23] = {0, 1, 2, 3, 7, 8, 9, 10, 14, 15, 16, 17,
+                                    5, 6, 37, 38, 39, 40, 42, 43, 35, 36, 44};
+
+    r10 &= 0x1F;
+    return r10 < ARRAY_SIZE(num) ? num[r10] : 0;
+}
+
 static int64_t pentax_aes_period(void)
 {
-    static const uint32_t us[3][7] = {
-        { 5468, 2244, 1762, 1761, 3909, 3201, 1719 },
-        { 40004, 40005, 40014, 40023, 40007, 40002, 40013 },
-        { 33413, 33402, 33415, 33451, 33405, 33423, 33447 },
-    };
-    unsigned n = pentax_aes_reg[0x10] & 0x1F;
+    static const uint32_t us[3] = { PENTAX_AES_MIN_US, 40000, 33400 };
+    int n = pentax_aes_n(pentax_aes_reg[0x10]);
 
-    return pentax_body->ae_ppu_wd && n < 21 ?
-           MAX(us[n / 7][n % 7], PENTAX_AES_MIN_US) * (int64_t)SCALE_US : 0;
+    if (!pentax_body->ae_ppu_wd) {
+        return 0;
+    }
+    return us[n < 21 ? n / 7 : 2] * (int64_t)SCALE_US;
 }
 
 static void pentax_aes_vsync(void *opaque)
@@ -1389,11 +1399,9 @@ static void pentax_aes_wr(hwaddr pa, uint64_t val)
  */
 static int pentax_aes_num(void)     /* 7 x flicker + readout mode m */
 {
-    static const uint8_t num[14] = {0, 1, 2, 3, 7, 8, 9, 10, 14, 15, 16, 17,
-                                    5, 6};
-    uint32_t r10 = pentax_aes_lat[0x10] & 0x1F;
+    int n = pentax_aes_n(pentax_aes_lat[0x10]);
 
-    return r10 < ARRAY_SIZE(num) ? num[r10] : 0;
+    return n < 21 ? n : 0;
 }
 
 static double pentax_aes_exposure(void)
