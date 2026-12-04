@@ -1268,6 +1268,28 @@ static uint32_t pentax_aes_reg[0x80], pentax_aes_lat[0x80];
 static QEMUTimer *pentax_aes_t;
 
 static void pentax_aewd_frame(void);
+static uint8_t pentax_ppu_reg[0x40000];   /* PPU registers, byte addressed */
+
+/*
+ * KP: does the PPU's AE wave detection run on this AE frame, so that its end
+ * raises EXIU INT0? FACT (KP 1.31 image B): AeSensorService counts INT0 at
+ * +0x981C (FUN_40664ED8). After a still its exposure FUN_4066A0C0 zeroes the
+ * count, enables the AEWD (0x2400 = 0x31, at the first AE VSYNC), waits one
+ * more VSYNC, queues 0x2410 = 0x0D (bit 0, [3:1] = 6; FUN_409DE89C, its only
+ * writer of 6), waits r9 = request +0x18 INT0s (0 in every run) and 3 more
+ * VSYNCs, reads the result and wants the count to be r9 + 2, else "[AeSenSer]
+ * Exposure Timing Error" and the result is dropped (0x4066A30C). The queued
+ * write goes out at the next INT0 (PPU event class 0x10; FUN_409DEA04 holds
+ * class 0x10 transmits while r9 INT0s are counted). So the count is r9 + 2
+ * if no INT0 comes while 0x2400 bit 0 is clear and none after 0x2410 = 0x0D
+ * (INF: the AEWD off, and 0x0D its hold setting). The board pulsed INT0 at
+ * every AE VSYNC: 5 for r9 0, at every P / Av / Tv viewfinder still.
+ */
+static bool pentax_aewd_on(void)
+{
+    return (pentax_ppu_reg[0x2400] & 1) &&
+           (pentax_ppu_reg[0x2410] & 0xF) != 0xD;
+}
 
 /*
  * The KP's AE sensor frame (PentaxBody.ae_ppu_wd), or 0 to stay on the VD
@@ -1317,7 +1339,7 @@ static void pentax_aes_vsync(void *opaque)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t p = pentax_aes_period();
 
-    if (pentax_body->ae_ppu_wd && pentax_aes_lat[0x31]) {
+    if (pentax_body->ae_ppu_wd && pentax_aes_lat[0x31] && pentax_aewd_on()) {
         pentax_aewd_frame();            /* the frame that just ended */
         pentax_exiu_pulse(PENTAX_EXIU_INT0);
     }
@@ -1748,7 +1770,6 @@ static uint8_t *pentax_ppu_ch;            /* HDMAC1 ch1 CONFA, io-2c window */
  * (inferred): a read's reply is copied from rxbuf + 8 (FUN_405c1d74 at
  * 0x405c1de8).
  */
-static uint8_t pentax_ppu_reg[0x40000];   /* register file, byte addressed */
 static uint32_t pentax_ppu_next;          /* ch2 source after the last one */
 static uint32_t pentax_ppu_rd;            /* register of the last read */
 static uint32_t pentax_ppu_cur;           /* next register of the request */
