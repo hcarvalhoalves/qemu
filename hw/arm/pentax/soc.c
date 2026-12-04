@@ -985,4 +985,3 @@ void pentax_soc_init(void)
                           PENTAX_I2C_CH * 0x400);
     memory_region_add_subregion(sysmem, 0x2C013000, mr);
 }
-
