@@ -685,6 +685,8 @@ static struct {
     uint8_t gyro[9];        /* 'B': the filter record B handed over */
     uint8_t sr[26];         /* 'Y': shake-reduction record */
     uint8_t sr_seg;         /* its segment on the next DspState frame */
+    uint8_t sr_sent[26];    /* 'Y' as B last got it */
+    bool sr_cut;            /* a 'Y' cut by another record: send again */
     uint8_t dsp[24];        /* B's last DspState */
     bool dsp_new;           /* changed, not logged yet */
 } pentax_sric;
@@ -711,6 +713,18 @@ static void pentax_sric_send(uint8_t cmd, const uint8_t *data, uint8_t len)
     pentax_sric.iseg = 0;
 }
 
+/*
+ * The 'Y' record goes out (two DspState frames) only when it differs from
+ * what B last got. Sent on every DspState frame, B's handlers ran for each
+ * one, and a K-1 II live view still never released (vf-lv-vf).
+ * ponytail: INF when the real SRIC sends 'Y'; on change keeps B's flows.
+ */
+static bool pentax_sric_y_due(void)
+{
+    return pentax_sric.sr_seg || pentax_sric.sr_cut ||
+           memcmp(pentax_sric.sr, pentax_sric.sr_sent, sizeof(pentax_sric.sr));
+}
+
 /* In byte p of a run frame, B's byte 0..p already in out[] */
 static uint8_t pentax_sric_in(unsigned p)
 {
@@ -718,7 +732,7 @@ static uint8_t pentax_sric_in(unsigned p)
     const uint8_t *data = pentax_sric.idata;
     unsigned len = pentax_sric.ilen, i;
 
-    if (!cmd && pentax_sric.out[0] == 0x02) {
+    if (!cmd && pentax_sric.out[0] == 0x02 && pentax_sric_y_due()) {
         cmd = 'Y';                          /* rides on B's DspState */
         seg = pentax_sric.sr_seg;
         data = pentax_sric.sr;
@@ -785,12 +799,17 @@ static void pentax_sric_frame(void)
      * ("Packet SRIC CMD Error!"), so 'Y' restarts at 0 after any other.
      */
     if (pentax_sric.icmd) {
+        pentax_sric.sr_cut |= pentax_sric.sr_seg;
         pentax_sric.sr_seg = 0;
         if (++pentax_sric.iseg * 13 >= pentax_sric.ilen) {
             pentax_sric.icmd = 0;           /* record sent */
         }
-    } else if (o[0] == 0x02) {
+    } else if (o[0] == 0x02 && pentax_sric_y_due()) {
         pentax_sric.sr_seg ^= 1;
+        if (pentax_sric.sr_seg) {
+            pentax_sric.sr_cut = false;
+            memcpy(pentax_sric.sr_sent, pentax_sric.sr, sizeof(pentax_sric.sr));
+        }
     }
     if (o[0] == 0x02 && o[1] < 2) {
         unsigned n = o[1] ? 11 : 13;
