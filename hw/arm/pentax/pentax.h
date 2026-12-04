@@ -232,6 +232,7 @@ typedef struct PentaxLens {
     uint8_t rom_len;    /* 0: no ROM (DPU reg 0x19 bit 3 clear) */
     bool zoom;          /* ROM[8] follows pentax_lens_focal */
     uint8_t rom[32];
+    bool kaf2;          /* a KAF2 lens CPU answers (io.c) */
 } PentaxLens;
 bool pentax_lens_select(const char *name);
 const char *pentax_lens_name(void);

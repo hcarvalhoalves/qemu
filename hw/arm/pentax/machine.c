@@ -27,7 +27,7 @@
  *        [,honor-force=0|1][,sensor-raw=FILE]
  *        [,sensor-raw-exposure=T:ISO[:F]][,scene-ev=EV][,nand-image=FILE]
  *        [,scene-focus=PULSES][,scene-faces=X:Y:W:H[/...]]
- *        [,lens=f50|a|da][,lens-focal=MM]
+ *        [,lens=f50|a|da|kaf2][,lens-focal=MM]
  *        [,jack=0|1|2|3][,board-id=0..15][,door-open=on|off][,h264-fill=PCT]
  *        [,gps=LAT:LON[:ALT]]
  *        [-drive if=sd,format=raw,file=sd.img]
@@ -785,8 +785,9 @@ static void pentax_class_init(ObjectClass *oc, const void *data)
                                   pentax_set_lens);
     object_class_property_set_description(oc, "lens",
         "the lens on the mount: f50 (default, the firmware's own test "
-        "vector, an F 50mm F1.4), a (an A lens: no ROM, MF, F1.4-F22) or "
-        "da (a DA-style zoom ROM, focal length from lens-focal)");
+        "vector, an F 50mm F1.4), a (an A lens: no ROM, MF, F1.4-F22), "
+        "da (a DA-style zoom ROM, focal length from lens-focal) or kaf2 "
+        "(a KAF2 lens-CPU zoom, focal length from lens-focal)");
     object_class_property_add_uint32_ptr(oc, "lens-focal", &pentax_lens_focal,
                                          OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "lens-focal",

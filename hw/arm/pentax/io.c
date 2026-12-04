@@ -895,6 +895,8 @@ static void pentax_ap_start(void)
  *    as the f50 stream gives, ID 0x50 (INF: chosen, no entry in A's
  *    special-lens tables, exiftool "Unknown (4 80)"), ROM[8] from
  *    lens-focal (settable at run time; B sees it at the next detection).
+ *  - kaf2: a KAF2 lens-CPU zoom (ROM[0] & 7 = 1: kind 0x28, below), the
+ *    da's ROM; the lens CPU's 0x33 reply carries ROM[8] from lens-focal.
  * ponytail: the da keeps the vector's aperture bytes (F1.4-F22 at every
  * focal length); a real zoom's open aperture follows the zoom.
  */
@@ -907,6 +909,10 @@ static const PentaxLens pentax_lenses[] = {
         0x18, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x61,
         0x00, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB,
         0xFF, 0xFF, 0xFF, 0x50 } },
+    { "kaf2", 0x10, 8, 2, 32, true, {
+        0x19, 0xD4, 0x2D, 0xB5, 0x86, 0x03, 0x4F, 0x61,
+        0x00, 0x28, 0x89, 0x3C, 0x01, 0x11, 0xA6, 0xFB,
+        0xFF, 0xFF, 0xFF, 0x50 }, true },
 };
 static const PentaxLens *pentax_lens = &pentax_lenses[0];
 uint32_t pentax_lens_focal = 35;        /* lens-focal, mm (da) */
@@ -1117,6 +1123,92 @@ static void pentax_mcu_gpio(uint32_t old, uint32_t new)
  */
 static uint8_t pentax_m100_reg[256], pentax_m100_cmd;
 static unsigned pentax_m100_pos, pentax_lens_pos;
+
+/*
+ * KAF2 lens CPU (PentaxLens.kaf2) on the ROM's lines. FACT, K-1 II image A
+ * (LensKaf2 FUN_4009F440, transport FUN_4009F174 / FUN_4009EFDC /
+ * FUN_4009EDBC) and lens=kaf2 runs on both bodies: a ROM with ROM[0] & 7
+ * != 0 is kind 0x28; detection then sends 0xC8 (FUN_4009FA5C). DPU reg
+ * 0x18 bit 2 set = the body drives DATA (sends), clear = it reads: the ROM
+ * streams after RES (bit 4) falls with 0xEB, a command byte goes out with
+ * 0xED (0xEF for 0xC8) and its reply comes back with 0xE9. After each
+ * command and each reply A waits (3 ticks) for a busy pulse on GPIO
+ * 0xD0002008 bit 2: high, low, high (4 = timeout, the lens is dropped to
+ * kind 4). Replies, copied into A's ROM image (FUN_4009DB1C): 0x31
+ * ROM[0..7], 0x32 ROM[8..15], 0x33 ROM[0..15] (the periodic check: the
+ * zoom), 0x38 ROM[0x14], 0x39 ROM[0x15..0x18], 0x3A ROM[0x1B..0x1E],
+ * 0x3B ROM[0x1F], 0x64 ROM[0x19..0x1A], 0x6C ROM[4..6]; 0x6D one byte to
+ * LensService +0xB, the lens ID (Exif LensType = (6, ID); 8 and >= 0xC
+ * take other paths in FUN_4009C424); 0x60 one byte whose bit 6 makes it
+ * an AF lens (LensDataBuilder FUN_400A251C); 0x61-0x63 one byte; 0x65,
+ * 0x6A, 0x6B need LensKaf2 +6 bit 7, which only an SDM lens's 0x8205
+ * sets, so this lens never gets them.
+ * INF (chosen): ID 0x0B (no exiftool entry: "Unknown (6 11)"), 0 for the
+ * bytes not listed.
+ * Open: in the viewfinder AF-S focuses and beeps, but a full press never
+ * releases (B's meter never comes on in the half-press); live view AF and
+ * stills work.
+ */
+static uint8_t pentax_kaf2_cmd, pentax_kaf2_tx[16], pentax_kaf2_ptx;
+static bool pentax_kaf2_got;                /* a command, reply not read */
+static int64_t pentax_kaf2_t = INT64_MIN / 2;   /* last byte */
+
+static const struct { uint8_t cmd, off, n; } pentax_kaf2_rom[] = {
+    { 0x31, 0, 8 }, { 0x32, 8, 8 }, { 0x33, 0, 16 }, { 0x38, 0x14, 1 },
+    { 0x39, 0x15, 4 }, { 0x3A, 0x1B, 4 }, { 0x3B, 0x1F, 1 },
+    { 0x64, 0x19, 2 }, { 0x6C, 4, 3 },
+};
+
+static void pentax_kaf2_reply(uint8_t c)
+{
+    static unsigned long seen[256 / BITS_PER_LONG];
+
+    memset(pentax_kaf2_tx, 0, sizeof(pentax_kaf2_tx));
+    pentax_kaf2_ptx = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(pentax_kaf2_rom); i++) {
+        if (pentax_kaf2_rom[i].cmd == c) {
+            for (unsigned k = 0; k < pentax_kaf2_rom[i].n; k++) {
+                pentax_kaf2_tx[k] = pentax_lens_rom(pentax_kaf2_rom[i].off + k);
+            }
+        }
+    }
+    pentax_kaf2_tx[0] = c == 0x6D ? 0x0B : c == 0x60 ? 0x40 : pentax_kaf2_tx[0];
+    if (!test_and_set_bit(c, seen)) {
+        qemu_log("pentax-lens: %.3f s lens CPU command %02x\n",
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, c);
+    }
+}
+
+/* one byte with DPU reg 0x18 = s on the KAF2 link */
+static uint8_t pentax_kaf2_xfer(uint8_t s, uint8_t out)
+{
+    pentax_kaf2_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s & 4) {
+        if (!pentax_kaf2_got) {
+            pentax_kaf2_cmd = out;      /* 0x90-0x9F: data follows */
+        }
+        pentax_kaf2_got = true;
+        return 0xFF;
+    }
+    if (pentax_kaf2_got) {
+        pentax_kaf2_got = false;
+        pentax_kaf2_reply(pentax_kaf2_cmd);
+    }
+    return pentax_kaf2_ptx < sizeof(pentax_kaf2_tx) ?
+           pentax_kaf2_tx[pentax_kaf2_ptx++] : 0;
+}
+
+/*
+ * The busy line, GPIO 0xD0002008 bit 2.
+ * ponytail: A starts polling 3 to 70 us after the byte (traced), so the
+ * pulse repeats, 10 us low every 20 us for 2 ms; a real lens pulses once.
+ */
+static bool pentax_kaf2_busy(void)
+{
+    int64_t dt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - pentax_kaf2_t;
+
+    return dt < 2 * SCALE_MS && dt % 20000 >= 10000;
+}
 bool pentax_m100_selected(void)
 {
     return pentax_d0 && !(PENTAX_GPIO(0xD0002044) & 2);
@@ -1233,6 +1325,8 @@ static uint32_t pentax_gpio_in(hwaddr pa, uint32_t word)
             }
         }
         word = (word & ~0x20u) | (PENTAX_LENS_C & 2 ? 0x20 : 0);
+    } else if (pa == 0xD0002008 && pentax_lens->kaf2) {
+        word = (word & ~4u) | (pentax_kaf2_busy() ? 0 : 4);
     }
     return pentax_drive_gpio(pa, word);
 }
@@ -1270,6 +1364,9 @@ uint8_t pentax_lens_xfer(uint8_t out)
      * for ever on RDRF; with 0 (no flash) neither happens. INF: an empty
      * hot shoe reads 0.
      */
+    if (pentax_lens->kaf2 && (s & 0x81) == 0x81 && (s & 6) != 2) {
+        return pentax_kaf2_xfer(s, out);    /* 0xED / 0xEF / 0xE9 */
+    }
     if ((s & 0x84) != 0x80) {
         return 0;
     }
@@ -1454,6 +1551,9 @@ uint8_t pentax_dpu_xfer(uint8_t out)
     if (pentax_dpu_cmd & 0x80) {
         if (r == 0x18 && pentax_dpu_regs[r] & ~out & 0x10) {
             pentax_lens_pos = 0;                /* RES falls */
+        }
+        if (r == 0x18 && ~pentax_dpu_regs[r] & out & 4) {
+            pentax_kaf2_got = false;            /* a command starts */
         }
         if (r == 4 && pentax_body->seg_lcd &&
             (pentax_dpu_regs[r] ^ out) & 0x04) {
