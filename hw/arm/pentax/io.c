@@ -586,24 +586,49 @@ bool pentax_mcu_selected(void)
  * (FUN_40265e40), and the In frame 'Y' with no data is what B's
  * communication step FUN_403ac4f0 takes as nothing to report.
  * In frames carry [cmd][seg][13 data][byte sum], like B's; a record of more
- * than 13 bytes comes in segments, which B joins per cmd (FUN_4025a2f4)
+ * than 13 bytes comes in segments, which B joins per cmd (FUN_4036a238)
  * and hands to SricInformationService (slot 0x40, FUN_4032d7dc: 'B' gyro
  * filter 9 bytes, 'N' version 24, 'Y' shake reduction 26; table
- * 0x40a53870). Traced (K-1 II, lldb): the 'N' record below reaches
- * SetVersionInformationData FUN_4032d72c as sent.
- * ponytail: the SRIC boots once per power-on, sends its version record once
- * and has nothing else to report (no shake data, no gyro filter record, no
- * sensor-shift moves); replies to B's commands (FUN_4036a238) when SR /
- * pixel shift matter.
+ * 0x40a53870). B drops an In 'Y' unless its own frame was 0x02
+ * (FUN_403ac4f0), so the 'Y' record rides on B's DspState frames.
+ * What the model answers (static, K-1 II image B):
+ *  - 0x42 / 0x4E / 0x59 with no data are B's requests for the 'B' / 'N' /
+ *    'Y' records (RequestInformation FUN_4032d688, table 0x40a53864); B
+ *    waits 200 ms for 'B' at power-off (FUN_406d9f40, "sr gyro data
+ *    request timeout") and stores it as settings 0xF..0x11
+ *    (FUN_406df980). The 'B' record is the one B's set-up handed over at
+ *    power-on (0x1F item 0x0F, FUN_4036b408: settings 0xF / 0x10 as
+ *    big-endian u32, 0x11), sent back as it came.
+ *  - 0x02 is B's 24-byte DspState (two segments; fields table
+ *    0x40a5347c); its byte 6 bit 0 (field 0x1A) asks for the centre
+ *    drive, and the 'Y' record's byte 9 bit 4 (field 0x18, table
+ *    0x40a538a0) reports it: B sets the field and polls the report for
+ *    1 s (FUN_402dca5c, FUN_405fc988, "sric center drive timeout!").
+ *    The report follows the field from the next DspState on (INF).
+ *  - 'N' goes out unprompted once (below).
+ * Every other frame (SR mode 0x2B, 0x22 / 0x2D / 0x2E, the AA filter
+ * simulation's SetSrLpfItem 0x75, centre drive 0x76, set-up 0x1F, ...)
+ * is taken and logged (`pentax-sric:`, DspState when it changes), not
+ * acted on.
+ * ponytail: the SRIC boots once per power-on and moves nothing: the 'Y'
+ * record is zero but for the centre-drive bit (no shake data, no
+ * horizon), the 'N' version and date are unknown ('0' digits).
  */
 static struct {
     bool cs, upload, run;   /* frame open, data frame next, program runs */
     unsigned pos;
     uint8_t cmd;
     uint32_t word, sum;
-    uint8_t ocmd, isum;     /* run: B's frame command, In frame's sum */
-    int ver_seg;            /* 'N' segment to send, -1 before, 2 = sent */
-} pentax_sric = { .ver_seg = -1 };
+    uint8_t out[16];        /* run: B's frame */
+    uint8_t icmd, ilen, iseg, isum; /* run: In record in flight, its sum */
+    const uint8_t *idata;
+    bool ver;               /* 'N' sent unprompted */
+    uint8_t gyro[9];        /* 'B': the filter record B handed over */
+    uint8_t sr[26];         /* 'Y': shake-reduction record */
+    uint8_t sr_seg;         /* its segment on the next DspState frame */
+    uint8_t dsp[24];        /* B's last DspState */
+    bool dsp_new;           /* changed, not logged yet */
+} pentax_sric;
 
 /*
  * The 'N' version record (SricInformationService, 24 bytes, GetInformation
@@ -618,6 +643,34 @@ static const uint8_t pentax_sric_ver[24] = {
     [8] = '0', '0', '0', '0', 0, '0', '0', '0', '0', '0', '0', '0', '0',
     '0', '0',
 };
+
+static void pentax_sric_send(uint8_t cmd, const uint8_t *data, uint8_t len)
+{
+    pentax_sric.icmd = cmd;
+    pentax_sric.idata = data;
+    pentax_sric.ilen = len;
+    pentax_sric.iseg = 0;
+}
+
+/* In byte p of a run frame, B's byte 0..p already in out[] */
+static uint8_t pentax_sric_in(unsigned p)
+{
+    uint8_t cmd = pentax_sric.icmd, seg = pentax_sric.iseg;
+    const uint8_t *data = pentax_sric.idata;
+    unsigned len = pentax_sric.ilen, i;
+
+    if (!cmd && pentax_sric.out[0] == 0x02) {
+        cmd = 'Y';                          /* rides on B's DspState */
+        seg = pentax_sric.sr_seg;
+        data = pentax_sric.sr;
+        len = sizeof(pentax_sric.sr);
+    }
+    if (!cmd) {
+        return p == 0 ? 'Y' : 0;            /* nothing to report */
+    }
+    i = seg * 13 + p - 2;
+    return p == 0 ? cmd : p == 1 ? seg : i < len ? data[i] : 0;
+}
 
 uint8_t pentax_sric_xfer(uint8_t out)
 {
@@ -634,25 +687,17 @@ uint8_t pentax_sric_xfer(uint8_t out)
         return 0;
     }
     if (pentax_sric.run) {
-        /* In frame [cmd][seg][13 data][byte sum]: 'N' segments, else 'Y' */
-        int seg = pentax_sric.ver_seg;
-        bool ver = seg >= 0 && seg < 2;
-        unsigned i = seg * 13 + p - 2;
-        uint8_t in = 0;
+        uint8_t in;
 
+        if (p >= 16) {
+            return 0;
+        }
+        pentax_sric.out[p] = out;
         if (p == 15) {
             return pentax_sric.isum;
         }
-        if (p == 0) {
-            pentax_sric.ocmd = out;
-            pentax_sric.isum = 0;
-            in = ver ? 'N' : 'Y';
-        } else if (p == 1) {
-            in = ver ? seg : 0;
-        } else if (ver && i < sizeof(pentax_sric_ver)) {
-            in = pentax_sric_ver[i];
-        }
-        pentax_sric.isum += in;
+        in = pentax_sric_in(p);
+        pentax_sric.isum = (p ? pentax_sric.isum : 0) + in;
         return in;
     }
     switch (p) {
@@ -667,6 +712,60 @@ uint8_t pentax_sric_xfer(uint8_t out)
                pentax_sric.cmd == 0x67 ? pentax_sric.sum >> (8 * p) : 0;
     }
     return 0;
+}
+
+/* B's run frame out[] is complete: act on it, pick the next In record */
+static void pentax_sric_frame(void)
+{
+    const uint8_t *o = pentax_sric.out;
+    double t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
+    unsigned i;
+
+    /*
+     * B joins segments in order and drops a record cut by another one
+     * ("Packet SRIC CMD Error!"), so 'Y' restarts at 0 after any other.
+     */
+    if (pentax_sric.icmd) {
+        pentax_sric.sr_seg = 0;
+        if (++pentax_sric.iseg * 13 >= pentax_sric.ilen) {
+            pentax_sric.icmd = 0;           /* record sent */
+        }
+    } else if (o[0] == 0x02) {
+        pentax_sric.sr_seg ^= 1;
+    }
+    if (o[0] == 0x02 && o[1] < 2) {
+        unsigned n = o[1] ? 11 : 13;
+
+        if (memcmp(pentax_sric.dsp + o[1] * 13, o + 2, n)) {
+            memcpy(pentax_sric.dsp + o[1] * 13, o + 2, n);
+            pentax_sric.dsp_new = true;
+        }
+        if (o[1] && pentax_sric.dsp_new) {
+            pentax_sric.dsp_new = false;
+            qemu_log("pentax-sric: %.3f s DspState", t);
+            for (i = 0; i < sizeof(pentax_sric.dsp); i++) {
+                qemu_log(" %02x", pentax_sric.dsp[i]);
+            }
+            qemu_log("\n");
+        }
+        pentax_sric.sr[9] = (pentax_sric.sr[9] & ~0x10) |
+                            (pentax_sric.dsp[6] & 1) << 4;  /* centre */
+        return;
+    }
+    qemu_log("pentax-sric: %.3f s out", t);
+    for (i = 0; i < 15; i++) {
+        qemu_log(" %02x", o[i]);
+    }
+    qemu_log("\n");
+    if (o[0] == 0x1F && o[1] == 0 && o[2] == 0x0F) {
+        memcpy(pentax_sric.gyro, o + 3, sizeof(pentax_sric.gyro));
+    } else if (o[0] == 'B') {
+        pentax_sric_send('B', pentax_sric.gyro, sizeof(pentax_sric.gyro));
+    } else if (o[0] == 'N') {
+        pentax_sric_send('N', pentax_sric_ver, sizeof(pentax_sric_ver));
+    } else if (o[0] == 'Y') {
+        pentax_sric_send('Y', pentax_sric.sr, sizeof(pentax_sric.sr));
+    }
 }
 
 /* Scs (0xD000201C bit6, active low) after a write */
@@ -687,6 +786,7 @@ static void pentax_sric_scs(bool low)
     } else if (pentax_sric.cmd == 0xE2) {
         pentax_sric.run = true;
     } else if (pentax_sric.run && pentax_sric.pos >= 16) {
+        pentax_sric_frame();
         /*
          * The version record goes out from the frame after B's first
          * status poll (cmd 0x02, after its set-up frames 0x04 / 0x1F and,
@@ -694,10 +794,10 @@ static void pentax_sric_scs(bool low)
          * SRIC sends it is not known; the record sent with the first set-up
          * frame instead (K-1 II) cost B a 200 ms retry.
          */
-        if (pentax_sric.ver_seg >= 0 && pentax_sric.ver_seg < 2) {
-            pentax_sric.ver_seg++;
-        } else if (pentax_sric.ver_seg < 0 && pentax_sric.ocmd == 0x02) {
-            pentax_sric.ver_seg = 0;
+        if (!pentax_sric.ver && pentax_sric.out[0] == 0x02 &&
+            !pentax_sric.icmd) {
+            pentax_sric.ver = true;
+            pentax_sric_send('N', pentax_sric_ver, sizeof(pentax_sric_ver));
         }
     }
 }
