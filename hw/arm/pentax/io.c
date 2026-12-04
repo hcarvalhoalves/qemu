@@ -341,6 +341,11 @@ static struct {
     bool on;
     QEMUTimer *t;
 } pentax_gps;
+/*
+ * The first page after a power-on. INF: any delay past B's GpsControl
+ * exchange works; the real module's start-up time is not known.
+ */
+#define PENTAX_GPS_FIRST_MS 100
 
 static void pentax_put32(uint8_t *p, uint32_t v)
 {
@@ -418,7 +423,18 @@ static void pentax_gps_control(const uint8_t *rx)
         pentax_gps.t = timer_new_ms(QEMU_CLOCK_VIRTUAL, pentax_gps_tick, NULL);
     }
     timer_del(pentax_gps.t);
-    pentax_gps_tick(NULL);
+    /*
+     * B (FUN_405fa1dc) sets GpsInformationService's accept flag (+0x29)
+     * only after this exchange, and FUN_4063c56c wipes every page it
+     * decodes while the flag is clear: a page sent with the 0x7E return
+     * was lost, so the module read as off and a press soon after the
+     * power-on asked for on again (or did nothing). Power off clears B's
+     * record itself (FUN_4063be70), so the module just goes quiet.
+     */
+    if (pentax_gps.on) {
+        timer_mod(pentax_gps.t, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                  PENTAX_GPS_FIRST_MS);
+    }
 }
 
 /*

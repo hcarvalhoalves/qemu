@@ -216,25 +216,44 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
  * The cores run in turn (TCG round robin), so a receiver runs only once
  * the sender's time slice is over, where on the SoC it runs alongside.
  * B does not wait for the ack before its next send on mailbox 0
- * (CoreCommunicationService FUN_4032a534 claims SRC, writes the 9 words,
- * sets SEND), so a second send within one slice can overwrite the first
- * unread: B's 0x2800 report followed the GPS button's 0x2A00 switch
- * report by 14 us and A never saw the press. A send that finds the
- * message untaken is logged (-d guest_errors). Open: no yield fixed it.
- * Ending the claimer's slice at a claim split FUN_40468bdc's SRC write
- * from its read-back (B's ack IRQ cleared SRC between them, "[CoreComS]
- * Assertion failed : ' blRet '" in every K-1 II LV session); ending it
- * at every send let B answer A's instruction 6 (mailbox 5/6) before A had
- * marked it busy ("WaitBusyAnyCommand ... TimeUp!!!"); ending it at a
- * mailbox 0 send still let B overwrite (A did not take it in its slice)
- * and kept the KP's LV entry in mode 2; halting B until an interrupt
- * after a mailbox 0 send lost a K-1 II VF still after LV.
+ * (CoreCommunicationService FUN_4032a534 claims SRC with 1 << 0 and
+ * asserts the read-back (FUN_40468bdc, "blRet"), sets DSET 1 << 2, writes
+ * the 9 words, ORs SEND; its ack IRQ writes +0x34, clears SEND and frees
+ * SRC). Its claim checks only that SRC reads back its own bit, which it
+ * still does while its last message is untaken, so nothing in the
+ * protocol stops a second send: it relies on the receiver having taken
+ * the first. B's 0x2800 report followed the GPS button's 0x2A00 switch
+ * report by 14 us and overwrote it unread: A never saw the press. Ways
+ * to let A run first were tried and dropped (ending the claimer's slice
+ * at a claim split FUN_40468bdc's SRC write from its read-back, "[CoreComS]
+ * Assertion failed : ' blRet '" in every K-1 II LV session; at every
+ * send, B answered A's instruction 6 before A had marked it busy,
+ * "WaitBusyAnyCommand ... TimeUp!!!"; at a mailbox 0 send, B still
+ * overwrote and the KP's LV entry stayed in mode 2; halting B until an
+ * interrupt lost a K-1 II VF still after LV).
+ * So the mailbox keeps each sent message (pentax_ipcu_q, a snapshot of
+ * the 9 words and DSET at SEND) until a receiver acks it, and shows the
+ * next one only after the sender has taken that ack (its ack IRQ ends
+ * with SRC = 0): the receiver sees every message once, in order, as it
+ * would when it ran alongside. A sender that frees SRC while its message
+ * is untaken gives it up (A after 100 ms without an ack), as before.
+ * Data reads see the message on offer. A send to a mailbox whose queue
+ * is full overwrites its last entry (logged with -d guest_errors).
+ * ponytail: one ack bit, so two sends acked together raise one ack IRQ
+ * (B's ack handler notifies only the last requester, +200, either way).
  */
 #define PENTAX_IPCU_MB    16
 #define PENTAX_IPCU_LINES 16
 static uint32_t pentax_ipcu[0x1000 / 4];
 /* bit 2mb msg, 2mb+1 ack */
 static uint32_t pentax_ipcu_pend[PENTAX_IPCU_LINES];
+#define PENTAX_IPCU_QD    8
+#define PENTAX_IPCU_DATA  9                /* +0x40.. words */
+static struct {
+    unsigned n;                            /* untaken, [0] on offer */
+    uint32_t dset[PENTAX_IPCU_QD];
+    uint32_t d[PENTAX_IPCU_QD][PENTAX_IPCU_DATA];
+} pentax_ipcu_q[PENTAX_IPCU_MB];
 
 static void pentax_ipcu_update(void)
 {
@@ -246,6 +265,37 @@ static void pentax_ipcu_update(void)
 }
 
 #define MBR(mb, off) pentax_ipcu[(0x100 + (mb) * 0x80 + (off)) / 4]
+
+static void pentax_ipcu_pop(int mb)
+{
+    if (pentax_ipcu_q[mb].n) {
+        pentax_ipcu_q[mb].n--;
+        memmove(&pentax_ipcu_q[mb].dset[0], &pentax_ipcu_q[mb].dset[1],
+                sizeof(uint32_t) * pentax_ipcu_q[mb].n);
+        memmove(pentax_ipcu_q[mb].d[0], pentax_ipcu_q[mb].d[1],
+                sizeof(pentax_ipcu_q[mb].d[0]) * pentax_ipcu_q[mb].n);
+    }
+}
+
+/* raise the message on offer on its DSET lines, unless one is pending */
+static void pentax_ipcu_offer(int mb)
+{
+    int l;
+
+    if (!pentax_ipcu_q[mb].n) {
+        return;
+    }
+    for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+        if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
+            return;
+        }
+    }
+    for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+        if (pentax_ipcu_q[mb].dset[0] & (1u << l)) {
+            pentax_ipcu_pend[l] |= 1u << (2 * mb);
+        }
+    }
+}
 
 static uint64_t pentax_ipcu_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -267,6 +317,13 @@ static uint64_t pentax_ipcu_read(void *opaque, hwaddr addr, unsigned size)
         }
         return v;
     }
+    if (addr >= 0x100 && (addr - 0x100) / 0x80 < PENTAX_IPCU_MB) {
+        int mb = (addr - 0x100) / 0x80, i = ((addr - 0x100) % 0x80 - 0x40) / 4;
+
+        if (i >= 0 && i < PENTAX_IPCU_DATA && pentax_ipcu_q[mb].n) {
+            return pentax_ipcu_q[mb].d[0][i];
+        }
+    }
     return pentax_ipcu[addr / 4];
 }
 
@@ -285,32 +342,54 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
             MBR(mb, 0) = val;
         }
         if (val == 0) {
+            bool untaken = false;
+
             for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+                untaken |= pentax_ipcu_pend[l] & (1u << (2 * mb));
                 pentax_ipcu_pend[l] &= ~(3u << (2 * mb));
             }
+            if (untaken) {
+                pentax_ipcu_pop(mb);    /* given up (A's 100 ms timeout) */
+            }
+            pentax_ipcu_offer(mb);
         }
         break;
     case 0x08: /* SEND */
         MBR(mb, off) = val;
         if (val & 1) {
+            unsigned n = pentax_ipcu_q[mb].n;
+
+            if (n == PENTAX_IPCU_QD) {
+                qemu_log_mask(LOG_GUEST_ERROR, "pentax-ipcu: mailbox %d full, "
+                              "last message overwritten\n", mb);
+                n--;
+            }
+            pentax_ipcu_q[mb].dset[n] = MBR(mb, 0x10);
+            memcpy(pentax_ipcu_q[mb].d[n], &MBR(mb, 0x40),
+                   sizeof(pentax_ipcu_q[mb].d[n]));
+            pentax_ipcu_q[mb].n = n + 1;
+            pentax_ipcu_offer(mb);
+        }
+        break;
+    case 0x14: /* receiver: take the message, ack to the source lines */
+    case 0x30: {
+        bool took = false;
+
+        for (l = 0; l < PENTAX_IPCU_LINES; l++) {
+            if ((val & (1u << l)) && (pentax_ipcu_pend[l] & (1u << (2 * mb)))) {
+                pentax_ipcu_pend[l] &= ~(1u << (2 * mb));
+                took = true;
+            }
+        }
+        if (took) {
             for (l = 0; l < PENTAX_IPCU_LINES; l++) {
-                if (MBR(mb, 0x10) & (1u << l)) {
-                    if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
-                        qemu_log_mask(LOG_GUEST_ERROR, "pentax-ipcu: mailbox "
-                                      "%d sent again before line %d took "
-                                      "it\n", mb, l);
-                    }
-                    pentax_ipcu_pend[l] |= 1u << (2 * mb);
+                if (pentax_ipcu_pend[l] & (1u << (2 * mb))) {
+                    took = false;          /* another DSET line still due */
                 }
             }
         }
-        break;
-    case 0x14: /* receiver: clear message, ack to the source lines */
-    case 0x30:
-        for (l = 0; l < PENTAX_IPCU_LINES; l++) {
-            if (val & (1u << l)) {
-                pentax_ipcu_pend[l] &= ~(1u << (2 * mb));
-            }
+        if (took) {
+            pentax_ipcu_pop(mb);
         }
         MBR(mb, 0x38) |= val;
         MBR(mb, 0x3C) |= val;
@@ -320,6 +399,7 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
             }
         }
         break;
+    }
     case 0x34: /* sender: ack clear */
         MBR(mb, 0x38) &= ~val;
         MBR(mb, 0x3C) &= ~val;
@@ -905,3 +985,4 @@ void pentax_soc_init(void)
                           PENTAX_I2C_CH * 0x400);
     memory_region_add_subregion(sysmem, 0x2C013000, mr);
 }
+
