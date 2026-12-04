@@ -101,7 +101,12 @@
  * ms later). The window of block 127 ending (Mtos low) leaves the boot
  * loader: the MCU runs the new image and talks frames again (no new start-up
  * push).
- * ponytail: the flash lives for one QEMU run (not in the NAND image).
+ * The flash persists in mcu-flash.bin next to the NAND image
+ * (pentax_mcu_flash_path): read at power-on when it holds 128 KiB (logged
+ * with its sha256), written at the update's end. No file: the flash reads
+ * zeros, as before. ponytail: the model does not run the image, so a
+ * patched sub-MCU image survives a restart (the file, the boot line's
+ * sha256) without changing the MCU's replies.
  */
 #define PENTAX_MCU_Q 32
 #define PENTAX_MCU_FLASH 0x20000
@@ -514,18 +519,56 @@ static void pentax_mcu_fwup_end(void)
     pentax_mcu.pos = 0;
 }
 
+/* mcu-flash.bin in the NAND image's directory, or NULL without one */
+static char *pentax_mcu_flash_path(void)
+{
+    g_autofree char *d = NULL;
+
+    if (!pentax_nand_path) {
+        return NULL;
+    }
+    d = g_path_get_dirname(pentax_nand_path);
+    return g_build_filename(d, "mcu-flash.bin", NULL);
+}
+
 /* Mtos fell after block 127: the boot loader is done */
 static void pentax_mcu_fwup_done(void)
 {
     g_autofree char *h = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
                                                      pentax_mcu.flash,
                                                      PENTAX_MCU_FLASH);
+    g_autofree char *f = pentax_mcu_flash_path();
+    g_autoptr(GError) err = NULL;
 
     qemu_log("pentax-mcu: %.3f s firmware update done, %u blocks written, "
              "%u retries, flash sha256 %s\n",
              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, pentax_mcu.nblk,
              pentax_mcu.nretry, h);
+    if (f && !g_file_set_contents(f, (const char *)pentax_mcu.flash,
+                                  PENTAX_MCU_FLASH, &err)) {
+        warn_report("pentax: sub-MCU flash not saved: %s", err->message);
+    }
     pentax_mcu.fwup = false;
+}
+
+/* power-on: the flash a previous run's update left, if any */
+static void pentax_mcu_flash_load(void)
+{
+    g_autofree char *f = pentax_mcu_flash_path();
+    g_autofree char *buf = NULL, *h = NULL;
+    gsize n;
+
+    if (!f || !g_file_get_contents(f, &buf, &n, NULL)) {
+        return;
+    }
+    if (n != PENTAX_MCU_FLASH) {
+        warn_report("pentax: %s is %zu bytes, not %u: ignored", f,
+                    (size_t)n, PENTAX_MCU_FLASH);
+        return;
+    }
+    memcpy(pentax_mcu.flash, buf, n);
+    h = g_compute_checksum_for_data(G_CHECKSUM_SHA256, pentax_mcu.flash, n);
+    qemu_log("pentax-mcu: flash from %s, sha256 %s\n", f, h);
 }
 
 /* One CSIO byte on MFS ch2 while the SRIC is deselected. */
@@ -1709,6 +1752,7 @@ void pentax_io_init(void)
                sizeof(pentax_mcu_sw) : 39));
     }
     memcpy(pentax_keys, pentax_body->keys_idle, sizeof(pentax_keys));
+    pentax_mcu_flash_load();
     for (i = 0; i < pentax_body->ndials; i++) {
         pentax_dial_pos[i] = pentax_body->dials[i].start;
     }
