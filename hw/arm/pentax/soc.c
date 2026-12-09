@@ -7,6 +7,7 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "chardev/char-fe.h"
+#include "hw/core/cpu.h"
 #include "system/system.h"
 #include "pentax.h"
 
@@ -241,6 +242,22 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
  * is full overwrites its last entry (logged with -d guest_errors).
  * ponytail: one ack bit, so two sends acked together raise one ack IRQ
  * (B's ack handler notifies only the last requester, +200, either way).
+ * A send by B (core 0) also ends B's time slice, so A takes the message
+ * next, as it would within microseconds on the SoC; without it A took it
+ * only when B's slice ran out. FACT (K-1 II, k1-gps-still.keys with gps=,
+ * IPCU, store and PC traces): CaptureProcessService sent 0x2900
+ * (SetCounterInfo, FUN_405fc74c) and waited for A's ack; meanwhile
+ * BackEndProcessService ran SetState (FUN_4062b03c), an unlocked
+ * read-modify-write of the A-info record (FUN_40659470 read, FUN_40659580
+ * write); A's take came 30 us later and its ack woke CaptureProcessService
+ * inside that window, so its clear of A-info byte 6 bit 0 (0x41602006) was
+ * overwritten. A then kept deferring its key reports (A FUN_40001a54), B
+ * never saw the shutter button's release and CaptureProcessService polled
+ * for it every 10 ms (FUN_40562580, flag 0x200): no review, at 2 of 15
+ * half-press times. INF: the window is the firmware's own; the late take
+ * made it reachable. Before the queue, ending the slice at a mailbox 0
+ * send was among the tries above; the KP LV-entry stall in mode 2 seen
+ * then still comes at some key times, with or without this (TODO.md).
  */
 #define PENTAX_IPCU_MB    16
 #define PENTAX_IPCU_LINES 16
@@ -369,6 +386,9 @@ static void pentax_ipcu_write(void *opaque, hwaddr addr, uint64_t val,
                    sizeof(pentax_ipcu_q[mb].d[n]));
             pentax_ipcu_q[mb].n = n + 1;
             pentax_ipcu_offer(mb);
+            if (current_cpu && current_cpu->cpu_index == 0) {
+                cpu_exit(current_cpu);          /* B sent: A runs next */
+            }
         }
         break;
     case 0x14: /* receiver: take the message, ack to the source lines */
