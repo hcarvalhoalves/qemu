@@ -1164,9 +1164,6 @@ static unsigned pentax_m100_pos, pentax_lens_pos;
  * sets, so this lens never gets them.
  * INF (chosen): ID 0x0B (no exiftool entry: "Unknown (6 11)"), 0 for the
  * bytes not listed.
- * Open: in the viewfinder AF-S focuses and beeps, but a full press never
- * releases (B's meter never comes on in the half-press); live view AF and
- * stills work.
  */
 static uint8_t pentax_kaf2_cmd, pentax_kaf2_tx[16], pentax_kaf2_ptx;
 static bool pentax_kaf2_got;                /* a command, reply not read */
@@ -1382,11 +1379,20 @@ uint8_t pentax_lens_xfer(uint8_t out)
      * its handler, interrupting a lens ROM read on the same channel, spun
      * for ever on RDRF; with 0 (no flash) neither happens. INF: an empty
      * hot shoe reads 0.
+     * Reg 0x18 bits 0-2 are the lens lines' mode (FACT, A's setters
+     * FUN_4000D9A8 .. FUN_4000DB40: 3 the ROM stream, 7 the wake-up, 5
+     * send, 1 receive; FUN_4000DB00 clears all three): with a lens CPU A
+     * keeps the session (bit 7) between commands at 0xE8, and its flash
+     * traffic then runs with bits 0-2 clear (F: the same 8-byte bursts
+     * the f50 runs make at 0x00). INF: bits 0-2 clear, ch0 is off the lens
+     * lines. F: the ROM stream there set B's StrobeInformationService
+     * item 6 (INF: a flash present, not ready), so CaptureBayer's ready
+     * query 0x80018 failed: no meter in the half-press, no release.
      */
     if (pentax_lens->kaf2 && (s & 0x81) == 0x81 && (s & 6) != 2) {
         return pentax_kaf2_xfer(s, out);    /* 0xED / 0xEF / 0xE9 */
     }
-    if ((s & 0x84) != 0x80) {
+    if ((s & 0x84) != 0x80 || !(s & 3)) {
         return 0;
     }
     return pentax_lens_rom(pentax_lens_pos++);
