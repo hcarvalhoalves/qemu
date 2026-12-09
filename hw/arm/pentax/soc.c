@@ -69,8 +69,9 @@ static uint32_t pentax_tmr_count(int ch, uint32_t ctrl)
  * and INTE, then writes UF = 0, which drops the line
  * here, (reload + 1) counts after the start.
  * The request is the level UF & INTE: a write that sets INTE while UF is
- * still latched raises it again. A's busy-poll loops (FUN_4003c4cc) flip
- * ch1's INTE off and on every ~9.5 us, on only ~2 us of that; under icount
+ * still latched raises it again. Image A flips ch1's INTE off and on
+ * every ~9.5 us (FACT, timer traces; INF: a polling loop, the writer is
+ * not identified), on only ~2 us of that; under icount
  * the 1 ms underflows phase-locked to the off window and were dropped for
  * 8-39 ms in a row, so A missed B's capture phase 6 (SRAM 0x0100FC01),
  * kept 0x40182525 set and never reported the release: LV entry stalled
