@@ -68,6 +68,14 @@ static uint32_t pentax_tmr_count(int ch, uint32_t ctrl)
  * channels in PentaxBody.tmr_irqs (why: kp.c). The ISR needs UF (bit 2)
  * and INTE, then writes UF = 0, which drops the line
  * here, (reload + 1) counts after the start.
+ * The request is the level UF & INTE: a write that sets INTE while UF is
+ * still latched raises it again. A's busy-poll loops (FUN_4003c4cc) flip
+ * ch1's INTE off and on every ~9.5 us, on only ~2 us of that; under icount
+ * the 1 ms underflows phase-locked to the off window and were dropped for
+ * 8-39 ms in a row, so A missed B's capture phase 6 (SRAM 0x0100FC01),
+ * kept 0x40182525 set and never reported the release: LV entry stalled
+ * (K-1 II no LV still, KP stuck in mode 2). Event-count channels do not
+ * keep the latch (pentax_tmr_pulse), so they are left out.
  * The AF hardware adds ch1, A's 1 ms AF tick (io.c, AF hardware), ch2,
  * the AF motor's pulse counter, and ch5, AfMotor's control tick (GIC 0x85,
  * AfMotor OnInterrupt FUN_40051634; af.c).
@@ -190,6 +198,8 @@ static void pentax_tmr_write(uint8_t *mem, int ch, uint32_t c)
     }
     if (!(c & 4) || !(c & 8)) {
         qemu_set_irq(pentax_irq(0x80 + ch), 0);
+    } else if (pentax_tmr_uf[ch] && !pentax_tmr_evmode(ch)) {
+        qemu_set_irq(pentax_irq(0x80 + ch), 1);
     }
     if (!(c & 2) || pentax_tmr_evmode(ch)) {
         timer_del(pentax_tmr_t[ch]);
