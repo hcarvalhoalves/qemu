@@ -19,6 +19,11 @@ gsize pentax_sraw_len;
  * per-frame flag when a stale frame shows up.
  */
 uint32_t pentax_sraw_at;                /* where the last copied frame went */
+/*
+ * and the last four (Pixel Shift reads four frames, then its RAW encodes
+ * each; ponytail: 4 = Pixel Shift's count, the most any capture reads)
+ */
+uint32_t pentax_sraw_frames[4];
 
 /* ---- Image sensor (mock): frame clock and the LV picture -----------------
  * No sensor, AFE, PRO or B2Y is modelled; one virtual-clock timer stands in
@@ -112,6 +117,28 @@ static int64_t pentax_vd_grid(void)
 }
 
 static uint32_t pentax_pw[7], pentax_obd[2], pentax_pw_pend;
+/*
+ * K-1 II Pixel Shift Resolution reads four still frames through PWCH0
+ * with one TRG start (FACT, MMIO log: TRG 0x20044900 = 1 once, never
+ * written 0 between the frames; for frames 2-4 the firmware only writes
+ * the next buffer to PWSA, FUN_40385cb4, and CaptureBayer FUN_40389180
+ * clears its unit flags, waits for a VD, sleeps 30 ms, starts the PPU OB
+ * read and only then sets the readout config that Perform FUN_403853c4
+ * reads at the unit end: an end before that is the
+ * CaptureBayerService.cpp:2792-2794 asserts and the data abort at
+ * 0x403855D4). So a still-size readout leaves PWCHn running
+ * (pentax_pw_still): it makes no end of its own at a frame end, and a
+ * PWSA write re-arms it (pentax_pw_rearm): the next VD takes the next
+ * frame into the new buffer and the unit ends 100 ms after that VD, as
+ * after a TRG start (INF: the buffer as latched at the VD, as the AE
+ * sensor's PWCH0 below). TRG written anything but 1 stops it.
+ * Only while reload timer ch3 runs as Pixel Shift's VD generator
+ * (pentax_ps, see pentax_sensor_wr); other stills keep their unit end.
+ * ponytail: every frame is the same sensor-raw frame (no sub-pixel shift).
+ */
+static uint32_t pentax_pw_still, pentax_pw_rearm;
+static bool pentax_ps;
+static uint32_t pentax_ch3_reload;
 static bool pentax_b2y_pend;
 static int64_t pentax_due[8];             /* end time: PWCH0-6, [7] = B2Y */
 static QEMUTimer *pentax_unit_t;
@@ -434,7 +461,7 @@ static bool pentax_lv_zoomed(void)
     return pentax_lv_win[2] < 1 || pentax_lv_win[3] < 1;
 }
 
-static void pentax_sraw_readout(int n)
+static bool pentax_sraw_readout(int n)
 {
     uint32_t s = PENTAX_W20(0x20044904 + n * 0x100);
     uint32_t t = 0x20044100 + (s & 1) * 0x100;      /* s > 1 refused below */
@@ -449,13 +476,13 @@ static void pentax_sraw_readout(int n)
     g_autofree uint16_t *lut = NULL, *row = NULL;
 
     if (pentax_body->ae_afe_spi && p == 0x260) {
-        return;     /* the viewfinder AE sensor's PWCH0/1 frames (below) */
+        return false;   /* the viewfinder AE sensor's PWCH0/1 frames (below) */
     }
     if (s > 1 || !k || p % (w * 2) ||
         (uint64_t)w * h * k * 2 != pentax_sraw_len) {
         qemu_log("pentax: sensor-raw: readout %ux%u pitch %u is not the "
                  "file's size, not copied\n", w, h, p);
-        return;
+        return false;
     }
     if (e != 1 || bl != 64) {
         lut = g_new(uint16_t, 0x4000);
@@ -484,6 +511,10 @@ static void pentax_sraw_readout(int n)
              w, h, ph, e, bl, pentax_shutter_us, pentax_lens_fnum() / 100.0,
              pentax_cis_gain(pentax_cis_reg));
     pentax_sraw_at = a - ph * w * 2;
+    memmove(pentax_sraw_frames + 1, pentax_sraw_frames,
+            sizeof(pentax_sraw_frames) - sizeof(pentax_sraw_frames[0]));
+    pentax_sraw_frames[0] = pentax_sraw_at;
+    return true;
 }
 
 /*
@@ -1629,6 +1660,37 @@ static void pentax_unit_done(void *opaque)
     pentax_sensor_update();
 }
 
+/*
+ * A capture unit starts: it ends 100 ms later (see the top of the file).
+ * PWCH0/1 also take the sensor-raw frame; a still-size one leaves the unit
+ * running (pentax_pw_still) in a Pixel Shift capture.
+ */
+static void pentax_unit_start(int u)
+{
+    if (!pentax_unit_t) {
+        pentax_unit_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_unit_done,
+                                     NULL);
+    }
+    /*
+     * Each unit ends 100 ms after its own start. A start that joined a
+     * pending timer let a B2Y end before its PRCH0 start (1 ms after
+     * YRTRG) or a readout end early, which is the
+     * CaptureBayerService.cpp:2792-2795 assert (INF: a shutter right
+     * after a host develop, guest clock stopped and keys queued,
+     * landed in the next strip's window and crashed there).
+     */
+    pentax_due[u] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
+    if (u == 7) {
+        pentax_b2y_pend = true;
+    } else {
+        if (u < 2 && pentax_sraw_readout(u) && pentax_ps) {
+            pentax_pw_still |= 1u << u;
+        }
+        pentax_pw_pend |= 1u << u;
+    }
+    timer_mod_anticipate_ns(pentax_unit_t, pentax_due[u]);
+}
+
 static void pentax_ahip_frame(void *opaque);
 
 /*
@@ -1719,6 +1781,12 @@ static void pentax_vd_tick(void *opaque)
             pentax_vd_t0 = pentax_vd_grid();     /* this VD, on time */
             pentax_vd |= 0x1111;
             pentax_cis_vd();
+            for (int n = 0; n < 2; n++) {         /* next still frame */
+                if (pentax_pw_rearm >> n & 1) {
+                    pentax_pw_rearm &= ~(1u << n);
+                    pentax_unit_start(n);
+                }
+            }
         } else {
             pentax_iza_lv_frame();
             pentax_afd_frame();
@@ -1731,7 +1799,7 @@ static void pentax_vd_tick(void *opaque)
             pentax_aes_frame();
             for (int n = 0; n < 6; n++) {         /* free-running PWCHn */
                 if ((PENTAX_W20(0x20044900 + n * 0x100) & 3) == 1 &&
-                    !(pentax_pw_pend >> n & 1)) {
+                    !((pentax_pw_pend | pentax_pw_still) >> n & 1)) {
                     pentax_pw[n] |= 1;
                 }
             }
@@ -2592,32 +2660,46 @@ void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val)
         }
         pentax_sensor_update();
     }
+    if ((pa == 0x20044900 || pa == 0x20044A00) && (val & 3) != 1) {
+        pentax_pw_still &= ~(1u << (pa == 0x20044A00));     /* stopped */
+        pentax_pw_rearm &= pentax_pw_still;
+    } else if ((pa == 0x2004491C || pa == 0x20044A1C) &&
+               (pentax_pw_still >> (pa == 0x20044A1C) & 1)) {
+        pentax_pw_rearm |= 1u << (pa == 0x20044A1C);        /* next frame */
+    }
+    /*
+     * Reload timer ch3 (0x2C011030 control, +0xC reload) counting HDs as
+     * Pixel Shift's VD generator: its first frame starts it (FUN_40469850:
+     * +8 = 9, +0xC = 0x191B, control 0xCBF; FACT, traces) and then waits
+     * 10 ms for a VD (FUN_40385A04, else "VD Wait TIME OUT"); for frames
+     * 2-4 it is 0xCBC. Other captures use ch3 too (FACT, MMIO logs): the
+     * viewfinder still 0xCAF with reload 0, the K-1 II LV still 0xCBF
+     * with 0x2BD-0x9BC, the KP still 0xC97 with 0xFFFFFFFF. A full-frame
+     * reload (pentax_ps; ponytail: 0x1000-0xFFFF HDs, Pixel Shift's is
+     * the only one seen) tells Pixel Shift apart, so the others keep
+     * their timing. Its VD comes at the start (INF), so the frame grid
+     * restarts there.
+     * ponytail: the grid keeps the board's period afterwards, not the
+     * generator's 6438 HDs of 42.15 us (271 ms, the firmware's own sums).
+     */
+    if (pa == 0x2C01103C) {
+        pentax_ch3_reload = val;
+    } else if (pa == 0x2C011030) {
+        pentax_ps = (val & 0xC10) == 0xC10 && pentax_ch3_reload >= 0x1000 &&
+                    pentax_ch3_reload <= 0xFFFF;
+        if (pentax_ps && (val & 3) == 3 && pentax_vd_t &&
+            (PENTAX_W20(0x2004002C) & 0x1111)) {
+            timer_del(pentax_vd_t);
+            pentax_vd_t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            pentax_vd_phase = false;
+            pentax_vd_tick(NULL);
+        }
+    }
     if ((pa >= 0x20044900 && pa <= 0x20044F00 && !(pa & 0xFF) &&
          (val & 3) == 1) || (pa == 0x20061100 && (val & 3) == 1)) {
         int u = pa == 0x20061100 ? 7 : (pa - 0x20044900) >> 8;
 
-        if (!pentax_unit_t) {
-            pentax_unit_t = timer_new_ns(QEMU_CLOCK_VIRTUAL, pentax_unit_done,
-                                         NULL);
-        }
-        /*
-         * Each unit ends 100 ms after its own start. A start that joined a
-         * pending timer let a B2Y end before its PRCH0 start (1 ms after
-         * YRTRG) or a readout end early, which is the
-         * CaptureBayerService.cpp:2792-2795 assert (INF: a shutter right
-         * after a host develop, guest clock stopped and keys queued,
-         * landed in the next strip's window and crashed there).
-         */
-        pentax_due[u] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS;
-        if (u == 7) {
-            pentax_b2y_pend = true;
-        } else {
-            if (u < 2) {
-                pentax_sraw_readout(u);
-            }
-            pentax_pw_pend |= 1u << u;
-        }
-        timer_mod_anticipate_ns(pentax_unit_t, pentax_due[u]);
+        pentax_unit_start(u);
     } else if (pa == 0x20045600 && (val & 3) == 1) {
         pentax_prch_pend = true;        /* PRCH0 start: B2Y input from memory */
     } else if (pa >= 0x20044914 && pa <= 0x20044F14 && (pa & 0xFF) == 0x14) {

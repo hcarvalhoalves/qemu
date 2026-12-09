@@ -96,10 +96,10 @@ static void pentax_raw_decode8(void)
 }
 
 /*
- * Only the frame the board copied is encoded: MSA must be that readout's
- * buffer and HSIZE x VSIZE its size (that also bounds the host buffers,
- * which are sized from guest registers). Anything else just completes, as
- * without sensor-raw.
+ * Only a frame the board copied is encoded: MSA must be one of the last
+ * readouts' buffers (pentax_sraw_frames: Pixel Shift's four) and HSIZE x
+ * VSIZE its size (that also bounds the host buffers, which are sized from
+ * guest registers). Anything else just completes, as without sensor-raw.
  */
 static void pentax_raw_encode(bool lj)
 {
@@ -109,11 +109,15 @@ static void pentax_raw_encode(bool lj)
     uint64_t acc = 0;
     int nb = 0;
     g_autofree uint8_t *in = NULL, *out = NULL;
+    uint32_t msa = PENTAX_W20(0x200E0050);
+    bool copied = false;
 
-    if (PENTAX_W20(0x200E0050) != pentax_sraw_at ||
-        (uint64_t)w * h * 2 != pentax_sraw_len) {
+    for (x = 0; x < ARRAY_SIZE(pentax_sraw_frames); x++) {
+        copied |= msa && msa == pentax_sraw_frames[x];
+    }
+    if (!copied || (uint64_t)w * h * 2 != pentax_sraw_len) {
         qemu_log("pentax: sensor-raw: encode %ux%u at 0x%08x is not the "
-                 "copied frame, not encoded\n", w, h, PENTAX_W20(0x200E0050));
+                 "copied frame, not encoded\n", w, h, msa);
         return;
     }
     in = g_malloc(pentax_sraw_len);
@@ -121,7 +125,7 @@ static void pentax_raw_encode(bool lj)
     /* ponytail: 14-bit samples and DEFINIT (clamped), so |d| < 2^14, c <= 14 */
     vp[0][0] = vp[0][1] = vp[1][0] = vp[1][1] =
         MIN(PENTAX_W20(0x200E0058), 0x3FFF);
-    PENTAX_RD(pentax_sraw_at, in, pentax_sraw_len);
+    PENTAX_RD(msa, in, pentax_sraw_len);
     for (y = 0; y < h; y++) {
         for (x = 0; x < w && o < cap; x++) {
             int v = MIN(lduw_le_p(in + ((size_t)y * w + x) * 2), 0x3FFF);

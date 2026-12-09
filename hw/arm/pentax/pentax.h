@@ -300,7 +300,7 @@ void pentax_jpg_error(j_common_ptr c);
 /* sensor.c: sensor mock, sensor-raw, B2Y, LV, AE/AWB, PPU */
 extern uint8_t *pentax_sraw;            /* sensor-raw frame, u16 LE */
 extern gsize pentax_sraw_len;
-extern uint32_t pentax_sraw_at;
+extern uint32_t pentax_sraw_at, pentax_sraw_frames[4];
 uint32_t pentax_sensor_rd(hwaddr pa, uint32_t val);
 void pentax_sensor_wr(PentaxWin *w, hwaddr addr, hwaddr pa, uint64_t val);
 void pentax_sensor_load(void);
